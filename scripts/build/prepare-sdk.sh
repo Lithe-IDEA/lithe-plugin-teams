@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 : "${LITHE_CORE_RUST_DIR:?Set LITHE_CORE_RUST_DIR to the matching Lithe-core-rust checkout}"
 sdk="$(cd "$LITHE_CORE_RUST_DIR/shared/plugins/sdk/rust" && pwd -P)"
 export LC_ALL=C
-expected=302be66d03edfed3cab006c691d1191c0d168bb44471d583ca071a7b8e8fcb5d
+expected=fdcc90ddf5cd2a81cf5b042e35d39bff12542d18788ff50c92a0204e3d77d951
 if command -v sha256sum >/dev/null; then
   checksum() { sha256sum "$@"; }
 else
