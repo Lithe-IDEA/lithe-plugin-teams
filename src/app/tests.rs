@@ -4,7 +4,7 @@ use crate::store::File;
 #[test]
 fn reopening_a_passed_run_shows_the_review_without_restoring_a_grant() {
     use crate::relay::{Relay, Snapshot};
-    let (db, mut panel, task) = project();
+    let (mut db, mut panel, task) = project();
     let snap = |text: &str, version| Snapshot {
         id: "d1".into(),
         version,
@@ -27,6 +27,13 @@ fn reopening_a_passed_run_shows_the_review_without_restoring_a_grant() {
     }
     assert!(!display.contains("agentRelay") && !display.contains("确认验收"));
     assert!(!db.task(task.id).unwrap().accepted);
+    // The user can leave a completed review to inspect the discussion.
+    // Keep exactly one action leading back to this revision's decision.
+    panel.picker = true;
+    panel.overview = false;
+    let chat = Value::from(panel.render(&mut db, lang).unwrap()).to_string();
+    assert_eq!(chat.matches("details.").count(), 1, "{chat}");
+    assert!(chat.contains("查看改动并验收") && !chat.contains("agentRelay"));
 }
 
 fn project() -> (Store, Panel, Task) {
@@ -83,6 +90,30 @@ fn failed_review_preparation_rolls_back_the_input_and_preserves_the_draft() {
     assert_eq!(p.composer().unwrap().body, "Please review this change");
     assert!(db.messages(p.route, 0, i64::MAX, 10).unwrap().is_empty());
     assert!(p.pending.is_empty());
+}
+
+#[test]
+fn a_new_revision_returns_an_expired_assignment_to_chat_and_keeps_the_note() {
+    let (mut db, mut p, task) = project();
+    let lang = Lang::default();
+    p.picker = true;
+    p.change(&p.action("body"), "verify the next revision")
+        .unwrap();
+    p.target("first.0123456789abcdef00000000", false).unwrap();
+    p.prepare(&db, &task, lang, false).unwrap();
+    let node = p.pending[&p.route].ticket.node.clone();
+    p.render(&mut db, lang).unwrap();
+    assert!(p.manual && p.pending.len() == 1);
+    db.capture(&task, &file("revised")).unwrap();
+    let view = Value::from(p.render(&mut db, lang).unwrap()).to_string();
+    assert!(
+        view.contains("manual.") && !view.contains("agentDraft"),
+        "{view}"
+    );
+    assert!(p.pending.is_empty() && !p.manual && p.route.member.is_none());
+    assert_eq!(p.composer().unwrap().body, "verify the next revision");
+    p.receive(&mut db, &node, "late reply", lang).unwrap();
+    assert!(db.messages(p.route, 0, i64::MAX, 10).unwrap().is_empty());
 }
 
 #[test]
@@ -356,4 +387,170 @@ fn unsupported_host_keeps_local_tasks_but_never_sends_an_unsupported_button() {
     let v = Value::from(p.render(&mut db, Lang::new("zh-Hans")).unwrap()).to_string();
     assert!(v.contains("当前宿主") && v.contains("local note"));
     assert!(!v.contains("agentDraft") && !v.contains("prepare."));
+}
+
+#[test]
+fn private_drafts_and_acknowledgements_follow_the_member_across_swaps() {
+    let (mut db, mut panel, task) = project();
+    let lang = Lang::default();
+    let one = "abcd1234abcd1234abcd1234";
+    let two = "555566667777888899990000";
+    panel.picker = true;
+    panel.target(&format!("first.{one}"), true).unwrap();
+    let old = panel.route;
+    panel.change(&panel.action("body"), "private note").unwrap();
+    panel.prepare(&db, &task, lang, false).unwrap();
+    let pending = &panel.pending[&old];
+    let node = pending.ticket.node.clone();
+    assert_eq!(pending.draft.recipient, old.target());
+    assert_eq!(pending.draft.text.matches("private note").count(), 1);
+    assert!(db.messages(old, 0, i64::MAX, 10).unwrap().is_empty());
+    panel.pair_changed(&format!("{two}.{one}")).unwrap();
+    panel.receive(&mut db, &node, "late", lang).unwrap();
+    let new = panel.route;
+    assert_eq!(new.who, Role::Review);
+    assert_eq!(new.thread(), old.thread());
+    assert!(panel.pending.is_empty());
+    assert_eq!(panel.composer().unwrap().body, "private note");
+    assert!(db.messages(old, 0, i64::MAX, 10).unwrap().is_empty());
+    panel.prepare(&db, &task, lang, false).unwrap();
+    let request = &panel.pending[&new];
+    assert_eq!(request.draft.recipient, new.target());
+    let node = request.ticket.node.clone();
+    panel.target(&format!("first.{two}"), true).unwrap();
+    assert!(panel.composer().is_none());
+    panel
+        .receive(&mut db, &node, "private response", lang)
+        .unwrap();
+    panel.receive(&mut db, &node, "duplicate", lang).unwrap();
+    for route in [
+        panel.route,
+        Route {
+            task: task.id,
+            ..Default::default()
+        },
+    ] {
+        assert_ne!(route.thread(), new.thread());
+        assert!(db.messages(route, 0, i64::MAX, 10).unwrap().is_empty());
+        assert_eq!(db.cursor(route).unwrap().through, 0);
+    }
+    let messages = db.messages(old, 0, i64::MAX, 10).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].text, "private note");
+    assert_eq!(messages[1].text, "private response");
+    assert_eq!(db.cursor(old).unwrap().through, messages[0].id);
+    panel.target(&format!("second.{one}"), true).unwrap();
+    assert!(panel.composer().is_none());
+    panel
+        .pair_changed(&format!("{two}.aaaaaaaaaaaaaaaaaaaaaaaa"))
+        .unwrap();
+    assert!(!panel.route.private);
+}
+
+#[test]
+fn new_member_in_the_same_role_receives_public_work_without_echoes_or_private_notes() {
+    let lang = Lang::default();
+    for who in [Role::Build, Role::Review] {
+        let (mut db, panel, task) = project();
+        let one = "111122223333444455556666";
+        let two = "aaaabbbbccccddddeeeeffff";
+        let original = Route {
+            who,
+            member: Some(Member::parse(one).unwrap()),
+            ..panel.route
+        };
+        let replacement = Route {
+            member: Some(Member::parse(two).unwrap()),
+            ..original
+        };
+        let private = Route {
+            private: true,
+            ..original
+        };
+        db.post(&task, private, "private context").unwrap();
+        db.post(&task, original, "shared question").unwrap();
+        let first = prepare(&db, &task, original, lang, false).unwrap();
+        db.receive(&first.ticket, "first conclusion").unwrap();
+        let handoff = prepare(&db, &task, replacement, lang, false).unwrap();
+        let text = &handoff.draft.text;
+        assert!(text.contains("shared question") && text.contains("first conclusion"));
+        assert!(!text.contains("private context") && !text.contains(one));
+        db.receive(&handoff.ticket, "second conclusion").unwrap();
+        let back = prepare(&db, &task, original, lang, false).unwrap();
+        let text = &back.draft.text;
+        assert!(text.contains("second conclusion") && !text.contains(two));
+        assert!(!text.contains("first conclusion") && !text.contains("shared question"));
+        assert_eq!(
+            prepare(&db, &task, replacement, lang, false).unwrap().count,
+            0
+        );
+        let messages = db.messages(original, 0, i64::MAX, 10).unwrap();
+        assert_eq!(messages[1].author, who.key());
+        if who == Role::Review {
+            assert_eq!(
+                db.review_summary(&task).unwrap().as_deref(),
+                Some("second conclusion")
+            );
+        }
+    }
+}
+
+#[test]
+fn switching_from_legacy_to_named_handoffs_keeps_only_public_context_in_a_relay() {
+    use crate::relay::{Relay, Snapshot};
+
+    let (mut db, panel, task) = project();
+    let legacy = panel.route;
+    let lang = Lang::default();
+    let key = "111122223333444455556666";
+    let named = Route {
+        member: Some(Member::parse(key).unwrap()),
+        ..legacy
+    };
+    db.post(
+        &task,
+        Route {
+            private: true,
+            ..legacy
+        },
+        "old private note",
+    )
+    .unwrap();
+    let old = prepare(&db, &task, legacy, lang, false).unwrap();
+    db.receive(&old.ticket, "legacy public answer").unwrap();
+    let next = prepare(&db, &task, named, lang, false).unwrap();
+    assert!(next.draft.text.contains("legacy public answer"));
+    assert!(!next.draft.text.contains("old private note"));
+    db.receive(&next.ticket, "new public answer").unwrap();
+
+    let snapshot = Snapshot {
+        id: "d1".into(),
+        version: 0,
+        file: file("initial"),
+    };
+    let relay = Relay::prepare(&db, &task, snapshot, lang).unwrap();
+    let text = &relay.proposal.text;
+    assert!(text.contains("legacy public answer") && text.contains("new public answer"));
+    assert!(!text.contains(key) && !text.contains("old private note"));
+}
+
+#[test]
+fn intervening_message_rejects_an_old_preview_without_losing_user_input() {
+    let (mut db, mut panel, task) = project();
+    let lang = Lang::default();
+    panel.picker = true;
+    panel
+        .target("second.99990000aaaa222233334444", true)
+        .unwrap();
+    panel.change(&panel.action("body"), "unsaved").unwrap();
+    panel.prepare(&db, &task, lang, false).unwrap();
+    let node = panel.pending[&panel.route].ticket.node.clone();
+    db.post(&task, panel.route, "other window").unwrap();
+    panel.receive(&mut db, &node, "late", lang).unwrap();
+    let messages = db.messages(panel.route, 0, i64::MAX, 10).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].text, "other window");
+    assert_eq!(db.cursor(panel.route).unwrap().through, 0);
+    assert!(panel.pending.is_empty());
+    assert_eq!(panel.composer().unwrap().body, "unsaved");
 }

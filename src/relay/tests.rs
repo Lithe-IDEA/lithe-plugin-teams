@@ -24,6 +24,7 @@ fn run() -> (Store, Relay) {
             task: id,
             private: true,
             who: Role::Build,
+            member: None,
         },
         "secret-marker",
     )

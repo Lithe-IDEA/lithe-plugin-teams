@@ -20,6 +20,30 @@ impl Role {
     }
 }
 
+/// A native selection discloses only a scoped correlation key. The provider,
+/// account, session and executable are not part of plugin state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Member(u128);
+
+impl Member {
+    pub fn parse(key: &str) -> Result<Self> {
+        if key.len() != 24
+            || !key
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return Err(Fault::Invalid);
+        }
+        u128::from_str_radix(key, 16)
+            .map(Self)
+            .map_err(|_| Fault::Invalid)
+    }
+
+    fn key(self) -> String {
+        format!("{:024x}", self.0)
+    }
+}
+
 /// A private conversation with a given recipient never shares its message
 /// query, acknowledgement cursor or native conversation key with the room.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -27,18 +51,65 @@ pub struct Route {
     pub task: i64,
     pub private: bool,
     pub who: Role,
+    pub member: Option<Member>,
 }
 
 impl Route {
-    pub fn channel(self) -> &'static str {
+    // Old role-only conversations are a separate archive. Never assign them
+    // to whichever provider happens to occupy that role on a newer host.
+    pub fn channel(self) -> String {
         if self.private {
-            self.who.key()
+            self.member
+                .map_or_else(|| self.who.key().to_owned(), |m| format!("p.{}", m.key()))
         } else {
-            "room"
+            "room".into()
+        }
+    }
+
+    pub fn target(self) -> Option<String> {
+        self.member.map(|m| {
+            format!(
+                "{}.{}",
+                if self.who == Role::Build {
+                    "first"
+                } else {
+                    "second"
+                },
+                m.key()
+            )
+        })
+    }
+
+    fn receipt_key(self) -> String {
+        match self.member {
+            Some(m) if self.private => m.key(),
+            Some(m) => format!("{}.{}", self.who.key(), m.key()),
+            None => self.who.key().to_owned(),
+        }
+    }
+
+    // In a shared room two members can hold the same role in succession.
+    // Only the exact originating thread should skip its own reply. A private
+    // channel already identifies its member, even after swapping roles.
+    fn reply_author(self) -> String {
+        if self.private {
+            self.who.key().to_owned()
+        } else {
+            self.receipt_key()
         }
     }
 
     pub fn thread(self) -> String {
+        if let Some(m) = self.member {
+            let kind = if self.private {
+                "p"
+            } else if self.who == Role::Build {
+                "b"
+            } else {
+                "r"
+            };
+            return format!("t{}.{kind}{}", self.task, m.key());
+        }
         format!("t{}.{}.{}", self.task, self.channel(), self.who.key())
     }
 }
@@ -98,6 +169,8 @@ pub struct Ticket {
     pub revision: i64,
     pub next: Cursor,
     pub review: bool,
+    // A preview is reversible. Only a confirmed reply records this input.
+    pub staged: Option<(i64, String)>,
 }
 
 /// Last fully included message and the Unicode scalar offset within the next
@@ -110,9 +183,15 @@ pub struct Cursor {
 
 impl Message {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        // Keep the member key inside the store. Display, quotes and automatic
+        // handoffs see the same role as older, role-only records.
+        let mut author: String = row.get(1)?;
+        if let Some(end) = author.find('.') {
+            author.truncate(end);
+        }
         Ok(Self {
             id: row.get(0)?,
-            author: row.get(1)?,
+            author,
             text: row.get(2)?,
             revision: row.get(3)?,
         })
@@ -316,7 +395,7 @@ impl Store {
             .query_row(
                 "SELECT through,consumed FROM receipts WHERE task=? AND channel=? AND recipient=?
              ORDER BY through DESC,consumed DESC LIMIT 1",
-                params![route.task, route.channel(), route.who.key()],
+                params![route.task, route.channel(), route.receipt_key()],
                 |row| {
                     Ok(Cursor {
                         through: row.get(0)?,
@@ -331,14 +410,19 @@ impl Store {
     pub fn unread(&self, route: Route, cursor: Cursor, limit: u32) -> Result<Vec<Message>> {
         let mut stmt = self.0.prepare(
             "SELECT id,author,body,revision FROM messages
-             WHERE task=? AND channel=? AND id>? AND author<>? ORDER BY id LIMIT ?",
+             WHERE task=? AND channel=? AND id>?
+             AND CASE WHEN ?4='' THEN author='user' ELSE author<>?4 END ORDER BY id LIMIT ?5",
         )?;
         let rows = stmt.query_map(
             params![
                 route.task,
                 route.channel(),
                 cursor.through,
-                route.who.key(),
+                if route.private && route.member.is_some() {
+                    String::new()
+                } else {
+                    route.reply_author()
+                },
                 limit
             ],
             Message::read,
@@ -372,9 +456,28 @@ impl Store {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let route = ticket.route;
+        let mut next = ticket.next;
+        if let Some((last, input)) = &ticket.staged {
+            let latest: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(id),0) FROM messages WHERE task=? AND channel=?",
+                params![route.task, route.channel()],
+                |row| row.get(0),
+            )?;
+            if *last != latest {
+                return Err(Fault::Stale);
+            }
+            tx.execute(
+                "INSERT INTO messages(task,channel,author,body,revision) VALUES(?,?,'user',?,?)",
+                params![route.task, route.channel(), input, ticket.revision],
+            )?;
+            next = Cursor {
+                through: tx.last_insert_rowid(),
+                consumed: 0,
+            };
+        }
         let accepted = tx.execute("INSERT OR IGNORE INTO receipts(node,task,channel,recipient,through,consumed)
             SELECT ?1,id,?2,?3,?4,?5 FROM tasks WHERE id=?6 AND epoch=?7 AND revision=?8 AND NOT paused AND NOT accepted",
-            params![ticket.node,route.channel(),route.who.key(),ticket.next.through,ticket.next.consumed,route.task,ticket.epoch,ticket.revision])?;
+            params![ticket.node,route.channel(),route.receipt_key(),next.through,next.consumed,route.task,ticket.epoch,ticket.revision])?;
         if accepted != 1 {
             return Err(Fault::Stale);
         }
@@ -383,7 +486,7 @@ impl Store {
             params![
                 route.task,
                 route.channel(),
-                route.who.key(),
+                route.reply_author(),
                 clean(reply),
                 ticket.revision
             ],

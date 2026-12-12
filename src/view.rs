@@ -42,7 +42,11 @@ fn choices(id: String, value: &str, options: &[(&str, &str)]) -> Value {
 
 pub fn tasks(p: &Panel, tasks: &[(i64, String)], l: Lang) -> Vec<Value> {
     let mut out = vec![
-        label(l.t("新任务", "New task"), "title", "accent"),
+        label(l.t("新建协作任务", "New task"), "title", "accent"),
+        note(l.t(
+            "填写目标和验收条件。要让两位 Agent 自动协作，请关联一个已保存的文件。",
+            "Add a goal and a check. Link a saved file to run with two agents.",
+        )),
         field(
             "goal",
             l.t("目标", "Goal"),
@@ -78,8 +82,8 @@ pub fn tasks(p: &Panel, tasks: &[(i64, String)], l: Lang) -> Vec<Value> {
         out.push(note(short(quote, 240)));
     }
     out.push(note(l.t(
-        "可选。文件基线包含未保存的编辑，仅存于本项目的插件数据目录。",
-        "Optional baseline includes unsaved changes. Stored in this project's private plugin data.",
+        "文件基线包含未保存的编辑，仅存于本项目的插件数据目录。",
+        "Baseline includes unsaved changes. Stored in this project's private plugin data.",
     )));
     if !p.notice.is_empty() {
         out.push(banner(&p.notice, "accent"));
@@ -110,103 +114,186 @@ pub fn tasks(p: &Panel, tasks: &[(i64, String)], l: Lang) -> Vec<Value> {
     out
 }
 
-pub fn task(p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<Vec<Value>> {
-    let route = p.route;
-    if let Some(r) = &p.relay {
-        return relay_panel(db, t, r, l);
+fn group(style: &str, children: Vec<Value>) -> Value {
+    json!({"type":"section","style":style,"children":children})
+}
+
+fn action(p: &Panel, name: &str, title: &str, kind: &str) -> Value {
+    let mut b = primary(p.action(name), title);
+    if p.picker {
+        b["agentPreview"] = json!(kind);
     }
-    let state = if t.accepted {
-        l.t("已验收", "Accepted")
+    b
+}
+
+fn pair(p: &Panel, l: Lang, enabled: bool) -> Value {
+    json!({"type":"agentPair","id":p.action("pair"),
+        "label":l.t("负责实现","Builder"),"peerLabel":l.t("负责审查","Reviewer"),
+        "enabled":enabled})
+}
+
+fn state(t: &Task, l: Lang) -> (&'static str, &'static str) {
+    if t.accepted {
+        (l.t("已验收", "Accepted"), "success")
     } else if t.paused {
-        l.t("已停止", "Stopped")
+        (l.t("已暂停", "Paused"), "secondary")
     } else if t.running() {
-        l.t("自动协作中", "Running")
+        (l.t("协作中", "Running"), "accent")
     } else if t.ready() {
-        l.t("待你验收", "Awaiting acceptance")
+        (l.t("待你验收", "Awaiting acceptance"), "success")
     } else if t.reviewed {
-        l.t("已收到审查意见", "Feedback received")
+        (l.t("已收到审查意见", "Feedback received"), "accent")
     } else if t.changed() {
-        l.t("待审查", "Needs review")
+        (l.t("待审查", "Needs review"), "warning")
+    } else if t.file.is_none() {
+        (l.t("仅讨论", "Discussion only"), "secondary")
+    } else if !t.run_state.is_empty() {
+        (l.t("已停止", "Stopped"), "warning")
     } else {
-        l.t("进行中", "Active")
-    };
-    let tab = if p.overview {
-        "task"
-    } else if route.private {
-        "private"
-    } else {
-        "room"
-    };
-    let status = format!("T{} · v{} · {}", t.id, t.revision, state);
-    let mut out = vec![
-        row(vec![
-            button("tasks", l.t("全部任务", "Tasks")),
-            label(
-                status,
-                "caption",
-                if t.accepted { "success" } else { "accent" },
-            ),
-        ]),
-        json!({"type":"label","style":"strong","text":short(&t.goal,160)}),
-        choices(
-            p.action("tab"),
-            tab,
-            &[
-                ("room", l.t("讨论", "Discussion")),
-                ("private", l.t("私聊", "Private")),
-                ("task", l.t("任务", "Task")),
-            ],
-        ),
+        (l.t("待启动", "Ready to start"), "accent")
+    }
+}
+
+fn header(p: &Panel, t: &Task, l: Lang) -> Vec<Value> {
+    let (state, tone) = state(t, l);
+    let mut top = vec![
+        button("tasks", l.t("全部任务", "Tasks")),
+        label(state, "caption", tone),
     ];
+    if p.detail.is_none() && !t.running() {
+        if p.overview || (p.picker && p.route.private && p.route.member.is_none()) {
+            top.push(button(p.action("chat"), l.t("返回讨论", "Back to chat")));
+        } else if !t.ready() {
+            // A reviewed run already has the prominent action below.
+            top.push(button(p.action("details"), l.t("任务详情", "Details")));
+        }
+    }
+    let mut out = vec![
+        row(top),
+        json!({"type":"label","style":"title","text":short(&t.goal,160)}),
+    ];
+    let file = t
+        .file
+        .as_ref()
+        .map_or(l.t("未关联文件", "No file linked"), |f| {
+            f.path.as_str()
+        });
+    out.push(note(format!("T{} · {} · v{}", t.id, file, t.revision)));
     if !p.notice.is_empty() {
         out.push(banner(&p.notice, "accent"));
     }
+    out
+}
+
+fn next_step(out: &mut Vec<Value>, p: &Panel, t: &Task, l: Lang) {
+    if t.accepted {
+        return;
+    }
+    if t.paused {
+        out.push(primary(p.action("resume"), l.t("继续任务", "Resume task")));
+        return;
+    }
+    if t.ready() {
+        if !p.overview {
+            out.push(primary(
+                p.action("details"),
+                l.t("查看改动并验收", "Review changes"),
+            ));
+        }
+        return;
+    }
+    if p.picker && t.active() {
+        out.push(pair(p, l, p.pending.is_empty()));
+    }
+    if let Some(route) = p.pending.keys().find(|r| r.task == t.id) {
+        if route != &p.route || p.overview {
+            out.push(button(
+                p.action("pending"),
+                l.t("回到待处理草稿", "Return to draft"),
+            ));
+        }
+        return;
+    }
+    if !p.supported {
+        out.push(banner(l.t("当前宿主未开放 Agent 会话。请确认已信任本地项目，仍可在此记录消息。",
+           "Agent sessions unavailable. Check project trust. You can still save local messages."),"warning"));
+        return;
+    }
+    if !p.relays {
+        return;
+    }
+    if t.file.is_none() {
+        out.push(primary(
+            p.action("capture"),
+            l.t("关联当前文件", "Link active file"),
+        ));
+        out.push(note(l.t(
+            "打开并保存要修改的文件，关联后即可启动自动协作。",
+            "Open and save a file, then link it for automatic collaboration.",
+        )));
+        return;
+    }
+    let mut start = action(
+        p,
+        "auto",
+        l.t("开始自动协作", "Start collaboration"),
+        "relay",
+    );
+    if p.picker {
+        start["width"] = json!("fill");
+        start["icon"] = json!("run");
+    }
+    out.push(start);
+    out.push(note(l.t(
+        "实现 → 审查 → 按需返工，最后由你验收。最多 3 轮。",
+        "Implement, review and revise up to 3 times. You decide whether to accept.",
+    )));
+}
+
+fn run_notice(t: &Task, l: Lang) -> Option<Value> {
+    if t.accepted || t.paused || t.reviewed {
+        return None;
+    }
+    let text = match t.run_state.as_str() {
+        "limit" => l.t(
+            "已达三轮上限。请检查最后一条返工意见。",
+            "Three rounds reached. Check the last revision request.",
+        ),
+        "unclear" => l.t(
+            "审查未明确给出本版结论。请核对意见后再审查。",
+            "No clear verdict for this version. Inspect the feedback and review again.",
+        ),
+        "unchanged" => l.t(
+            "没有可审查的新改动。请检查实现回复。",
+            "No new changes to review. Check the implementation reply.",
+        ),
+        "stopped" => l.t(
+            "已停止。现有文件和记录已保留。",
+            "Stopped. Changes and messages are preserved.",
+        ),
+        _ => return None,
+    };
+    Some(banner(text, "warning"))
+}
+
+pub fn task(p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<Vec<Value>> {
+    if let Some(r) = &p.relay {
+        return relay_panel(p, db, t, r, l);
+    }
+    let mut out = header(p, t, l);
     if t.running() {
         out.push(banner(
             l.t(
-                "另一个窗口正在自动协作。请在原窗口停止，或稍后刷新。",
-                "An exchange is running in another window. Stop it there or refresh later.",
+                "另一个窗口正在协作。请在原窗口停止，或稍后刷新。",
+                "Another window is running this task. Stop it there or refresh later.",
             ),
             "warning",
         ));
         out.push(button("refresh", l.t("刷新任务", "Refresh task")));
         return Ok(out);
     }
-    if !t.accepted && !t.paused && !t.reviewed {
-        let help = match t.run_state.as_str() {
-            "limit" => l.t(
-                "已达三轮上限，仍需返工。请检查最后一条意见。",
-                "Three rounds reached. Inspect the remaining feedback.",
-            ),
-            "unclear" => l.t(
-                "审查未明确给出本版结论。请核对意见，尚不能验收。",
-                "No clear verdict for this revision. Inspect the feedback before accepting.",
-            ),
-            "unchanged" => l.t(
-                "未得到可审查的新改动，已停止。请检查实现回复。",
-                "No new change to review. Check the implementation reply.",
-            ),
-            "stopped" => l.t(
-                "自动协作已停止，已保存的文件和记录仍保留。",
-                "Exchange stopped. Existing changes and records are preserved.",
-            ),
-            _ => "",
-        };
-        if !help.is_empty() {
-            out.push(banner(help, "warning"))
-        }
-    }
-    if p.overview {
-        let summary = if t.ready() {
-            db.review_summary(t)?
-        } else {
-            None
-        };
-        overview(&mut out, p, t, l, summary.as_deref());
-        return Ok(out);
-    }
     if let Some((id, page)) = p.detail {
-        let msg = db.message(route, id)?;
+        let msg = db.message(p.route, id)?;
         let pages = msg.text.chars().count().div_ceil(800).max(1);
         let index = page.min(pages - 1);
         let excerpt = msg
@@ -238,46 +325,96 @@ pub fn task(p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<Vec<Value>> {
         out.push(body(&excerpt));
         return Ok(out);
     }
-    out.push(choices(
-        p.action("member"),
-        route.who.key(),
-        &[
-            ("build", l.name(Role::Build)),
-            ("review", l.name(Role::Review)),
-        ],
-    ));
-    out.push(note(if route.private {
-        l.t(
-            "仅本成员可见，私聊消息不进入讨论。",
-            "Only this member. Private messages stay out of Discussion.",
-        )
-    } else {
-        l.t(
-            "讨论记录对团队可见，本次只交给选中的成员。",
-            "Team history. Only the selected member gets this handoff.",
-        )
-    }));
-    let messages = db.messages(route, 0, p.before, PAGE + 1)?;
+    if let Some(help) = run_notice(t, l) {
+        out.push(help)
+    }
+    let archive = p.picker && p.route.private && p.route.member.is_none();
+    if !archive {
+        next_step(&mut out, p, t, l);
+    }
+    if p.overview {
+        overview(&mut out, p, db, t, l)?;
+        return Ok(out);
+    }
+    if archive {
+        out.push(banner(
+            l.t(
+                "旧版私聊仅供查阅，没有关联到当前 Agent。",
+                "Previous private notes are read-only and not linked to a current agent.",
+            ),
+            "warning",
+        ));
+        out.push(note(l.name(p.route.who)));
+    } else if p.picker && t.active() && !t.ready() {
+        let selected = if p.route.private {
+            p.route.target()
+        } else {
+            None
+        };
+        out.push(json!({"type":"agentTarget","id":p.action("audience"),"text":l.t("团队讨论","Team chat"),"value":selected.as_deref().unwrap_or("room")}));
+    } else if !p.picker {
+        out.push(choices(
+            p.action("tab"),
+            if p.route.private { "private" } else { "room" },
+            &[
+                ("room", l.t("团队讨论", "Team chat")),
+                ("private", l.t("私聊", "Private")),
+            ],
+        ));
+        out.push(choices(
+            p.action("member"),
+            p.route.who.key(),
+            &[
+                ("build", l.name(Role::Build)),
+                ("review", l.name(Role::Review)),
+            ],
+        ));
+    }
+    history(&mut out, p, db, t, l, archive)?;
+    if t.active() && !archive && !t.ready() {
+        let controls = composer(p, db, l)?;
+        if p.picker {
+            out.push(group("footer", controls))
+        } else {
+            out.extend(controls)
+        }
+    }
+    Ok(out)
+}
+
+fn history(
+    out: &mut Vec<Value>,
+    p: &Panel,
+    db: &Store,
+    t: &Task,
+    l: Lang,
+    archive: bool,
+) -> Result<()> {
+    let messages = db.messages(p.route, 0, p.before, PAGE + 1)?;
     if messages.len() > PAGE as usize {
         out.push(button(p.action("older"), l.t("更早消息", "Older messages")));
     }
     if messages.is_empty() {
-        out.push(note(l.t(
-            "写下第一条消息，或引用编辑器选区。",
-            "Write a message or quote selected code.",
-        )));
+        if p.route.private {
+            out.push(note(l.t(
+                "这段私聊只有你和所选成员使用。私信不会加入团队讨论。",
+                "Private messages stay between you and the selected agent.",
+            )));
+        } else {
+            out.push(label(
+                l.t("验收条件", "Acceptance criteria"),
+                "strong",
+                "secondary",
+            ));
+            out.push(body(&short(&t.criteria, 180)));
+        }
     }
-    for msg in messages
+    let entries = messages
         .iter()
-        .skip(messages.len().saturating_sub(PAGE as usize))
-    {
+        .skip(messages.len().saturating_sub(PAGE as usize));
+    for msg in entries {
         let mut head = vec![label(
-            format!(
-                "{} · #{} · v{}",
-                l.speaker(&msg.author),
-                msg.id,
-                msg.revision
-            ),
+            format!("{} · v{}", l.speaker(&msg.author), msg.revision),
             "caption",
             if msg.revision < t.revision {
                 "muted"
@@ -287,20 +424,24 @@ pub fn task(p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<Vec<Value>> {
                 "secondary"
             },
         )];
-        if t.active() {
+        if t.active() && !archive && !t.ready() && !p.pending.contains_key(&p.route) {
             head.push(button(
                 p.action(&format!("quote-{}", msg.id)),
                 l.t("引用", "Quote"),
             ));
         }
-        if msg.text.chars().nth(240).is_some() {
+        if msg.text.chars().nth(180).is_some() {
             head.push(button(
                 p.action(&format!("full-{}", msg.id)),
                 l.t("全文", "Read more"),
             ));
         }
-        out.push(row(head));
-        out.push(body(&short(&msg.text, 240)));
+        let content = vec![row(head), body(&short(&msg.text, 180))];
+        if p.picker {
+            out.push(group("card", content))
+        } else {
+            out.extend(content)
+        }
     }
     if p.before != i64::MAX {
         out.push(button(
@@ -308,189 +449,260 @@ pub fn task(p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<Vec<Value>> {
             l.t("最新消息", "Latest messages"),
         ));
     }
-    if !t.active() {
-        out.push(note(l.t("可在任务页查看详情。", "See Task for details.")));
-        return Ok(out);
-    }
-    if !p.supported {
-        out.push(banner(
-            l.t(
-                "当前宿主不支持会话交接。仍可在本地记录消息。",
-                "Agent handoffs unavailable on this host. Local messages still work.",
-            ),
-            "warning",
-        ));
-    }
-    let composer = p.composer();
-    if let Some(c) = composer.filter(|s| !s.quote.is_empty()) {
-        out.push(note(short(&c.quote, 200)));
-        out.push(button(p.action("remove"), l.t("取消引用", "Remove quote")));
-    }
-    out.push(field(
-        p.action("body"),
-        l.t("消息", "Message"),
-        l.t(
-            "输入问题、决定或验证结果",
-            "Question, decision or test result",
-        ),
-        composer.map_or("", |c| c.body.as_str()),
-    ));
-    out.push(row(vec![
-        button(p.action("quote"), l.t("引用选区", "Quote selection")),
-        button(p.action("post"), l.t("仅记录", "Save locally")),
-    ]));
-    if let Some(pending) = p.pending.get(&route) {
-        let details = if pending.ticket.review {
-            l.t("含基线和当前文件", "Includes both snapshots")
-        } else {
-            l.t("含任务目标与验收条件", "Includes goal and checks")
-        };
-        out.push(banner(
-            format!(
-                "{} · v{} · {} {} · {}",
-                l.name(route.who),
-                pending.ticket.revision,
-                pending.count,
-                l.t(
-                    "条消息",
-                    if pending.count == 1 {
-                        "message"
-                    } else {
-                        "messages"
-                    }
-                ),
-                details
-            ),
-            "accent",
-        ));
-        if pending.more {
-            out.push(banner(
-                l.t(
-                    "还有未交接的消息。分享本次回复后，可继续准备下一批。",
-                    "More messages remain. Share a reply, then prepare the next batch.",
-                ),
-                "warning",
-            ));
-        }
-        out.push(note(l.t(
-            "请在原生会话中发送。完成后点「分享回复」带回本任务。",
-            "Send in the agent tab. Use Share reply there to bring the answer back.",
-        )));
-        let mut draft = primary(&pending.ticket.node, l.t("检查草稿", "Review draft"));
-        draft["agentDraft"] = json!(pending.draft);
-        out.push(row(vec![
-            draft,
-            button(p.action("withdraw"), l.t("撤销交接", "Withdraw")),
-        ]));
-    } else if p.supported {
-        let mut actions = vec![primary(
-            p.action("prepare"),
-            l.t("准备交接", "Prepare handoff"),
-        )];
-        if db.cursor(route)?.through > 0 {
-            actions.push(button(
-                p.action("replay"),
-                l.t("附近期历史", "Include history"),
-            ));
-        }
-        out.push(row(actions));
-        out.push(note(l.t(
-            "准备时会记录输入内容。发送前仍可编辑。",
-            "Preparing saves your message. Edit the draft before sending.",
-        )));
-    }
-    Ok(out)
+    Ok(())
 }
 
-fn relay_panel(db: &Store, t: &Task, r: &crate::relay::Relay, l: Lang) -> Result<Vec<Value>> {
+fn composer(p: &Panel, db: &Store, l: Lang) -> Result<Vec<Value>> {
+    let route = p.route;
+    let mut out = vec![];
+    if let Some(pending) = p.pending.get(&route) {
+        let details = if pending.ticket.review {
+            l.t("含两版文件", "Includes both versions")
+        } else {
+            l.t("含目标和验收条件", "Includes goal and checks")
+        };
+        out.push(note(format!(
+            "{} · {} {} · {}",
+            l.name(route.who),
+            pending.count,
+            l.t(
+                "条消息",
+                if pending.count == 1 {
+                    "message"
+                } else {
+                    "messages"
+                }
+            ),
+            details
+        )));
+        if pending.more {
+            out.push(note(l.t(
+                "分享回复后可继续下一批。",
+                "Share a reply before the next batch.",
+            )));
+        }
+        out.push(note(if pending.ticket.staged.is_some() {
+            l.t("在会话中发送。分享回复时，原始输入和回复会一起记入当前频道。",
+                "Send in the agent tab. Sharing a reply saves your original note and the answer in this channel.")
+        } else {
+            l.t("在 Agent 标签页发送，再点「分享回复」带回本任务。",
+                "Send in the agent tab. Choose Share reply there to bring the answer back.")
+        }));
+        let mut b = primary(&pending.ticket.node, l.t("检查草稿", "Review draft"));
+        b["agentDraft"] = json!(pending.draft);
+        out.push(row(vec![
+            b,
+            button(p.action("withdraw"), l.t("返回编辑", "Back to editing")),
+        ]));
+        return Ok(out);
+    }
+    if p.manual && !route.private {
+        out.push(note(l.t(
+            "选择接收任务和讨论记录的成员。",
+            "Choose who receives this task and its discussion.",
+        )));
+        let mut target = json!({"type":"agentTarget","id":p.action("assignee")});
+        if let Some(key) = route.target() {
+            target["value"] = json!(key);
+        }
+        out.push(target);
+        let mut actions = vec![button(
+            p.action("cancelManual"),
+            l.t("返回讨论", "Back to chat"),
+        )];
+        if route.member.is_some() {
+            actions.push(action(
+                p,
+                "prepare",
+                l.t("预览交办", "Preview draft"),
+                "draft",
+            ));
+            if db.cursor(route)?.through > 0 {
+                actions.push(button(
+                    p.action("replay"),
+                    l.t("附近期历史", "Include history"),
+                ));
+            }
+        }
+        out.push(row(actions));
+        return Ok(out);
+    }
+    let input = p.composer();
+    if let Some(c) = input.filter(|s| !s.quote.is_empty()) {
+        out.push(note(short(&c.quote, 90)));
+        out.push(button(p.action("remove"), l.t("取消引用", "Remove quote")));
+    }
+    let hint = if route.private {
+        l.t("写给所选成员，不进入讨论", "Write a private message")
+    } else {
+        l.t("补充要求、决定或验证结果", "Add a note or test result")
+    };
+    let mut message = field(
+        p.action("body"),
+        l.t("消息", "Message"),
+        hint,
+        input.map_or("", |c| c.body.as_str()),
+    );
+    message["info"] = json!(if !p.supported {
+        l.t("当前仅能保存本地消息。信任项目并启用原生 Agent 后可使用会话。", "Only local notes are available. Trust the project and enable a native agent to use conversations.")
+    } else if route.private {
+        l.t("仅保存会把私信写入本地记录。预览后在原生会话发送，分享回复时也会保存原始输入。", "Save note keeps a local copy. Preview opens a draft to send in the agent tab. Sharing a reply also saves your original note.")
+    } else if !p.picker {
+        l.t(
+            "加入讨论只保存本地记录。准备草稿后请在原生会话中确认和发送。",
+            "Add to chat saves a local note. Prepare a draft to review and send in the agent tab.",
+        )
+    } else {
+        l.t("加入讨论只保存本地记录。开始协作时两位成员可见，手动交办时先选择收件人。", "Add to chat saves a local note. Both agents receive it when you start collaboration. Assign lets you choose one recipient.")
+    });
+    out.push(message);
+    let mut actions = vec![button(p.action("quote"), l.t("引用选区", "Quote code"))];
+    if route.private {
+        actions.push(button(p.action("post"), l.t("仅保存", "Save note")));
+        if p.supported {
+            actions.push(action(p, "prepare", l.t("预览私信", "Preview"), "draft"));
+        }
+    } else {
+        if p.picker {
+            actions.push(button(p.action("manual"), l.t("手动交办", "Assign")));
+        } else if p.supported {
+            actions.push(button(
+                p.action("prepare"),
+                l.t("准备草稿", "Prepare draft"),
+            ));
+        }
+        actions.push(primary(p.action("post"), l.t("加入讨论", "Add to chat")));
+    }
+    if (!p.picker || route.private) && p.supported && db.cursor(route)?.through > 0 {
+        actions.push(button(
+            p.action("replay"),
+            l.t("附近期历史", "Include history"),
+        ));
+    }
+    out.push(row(actions));
+    out.push(note(if !p.supported {
+        l.t("仅保存在本项目。", "Saved only in this project.")
+    } else if route.private {
+        l.t(
+            "仅交给所选成员。预览后在会话里发送。",
+            "Only the selected agent. Send in the agent tab after preview.",
+        )
+    } else {
+        l.t(
+            "先保存在本地，启动协作或交办时共享。",
+            "Saved locally. Shared when you start or assign the task.",
+        )
+    }));
+    Ok(out)
+}
+fn relay_panel(
+    p: &Panel,
+    db: &Store,
+    t: &Task,
+    r: &crate::relay::Relay,
+    l: Lang,
+) -> Result<Vec<Value>> {
     let step = r.proposal.step;
     let mut out = vec![
-        label(
-            format!("T{} · v{} · {}", t.id, t.revision, short(&t.goal, 100)),
-            "strong",
-            "accent",
-        ),
-        note(t.file.as_ref().map_or("", |f| f.path.as_str())),
+        label(&t.goal, "title", "accent"),
+        note(format!(
+            "T{} · {} · v{}",
+            t.id,
+            t.file.as_ref().map_or("", |f| f.path.as_str()),
+            t.revision
+        )),
     ];
-    if r.started {
-        out.push(banner(
-            format!(
-                "{} {}/3 · {}",
-                l.t("轮次", "Round"),
-                step.div_ceil(2),
-                l.name(r.role())
-            ),
-            "accent",
-        ));
-    } else {
-        out.push(body(&t.criteria));
-        out.push(note(l.t("选择两个 Agent 并授权一次。仅共享本任务的目标、验收条件、关联文件、讨论与每轮最终回复，不含私聊。",
-            "Choose two agents and authorize once. Share the task, criteria, tracked file, discussion and final replies. Private messages stay out.")));
-        out.push(note(l.t("最多 3 轮，15 分钟。关闭侧栏即停止。审查通过后等你验收，不提交或合并。",
-            "Up to 3 rounds in 15 minutes. Closing the panel stops the run. You accept after review. No commit or merge.")));
+    if p.picker {
+        out.push(pair(p, l, false));
     }
     let mut offer = primary(
         r.node(),
         if r.started {
-            l.t("等待本轮回复", "Waiting for a reply")
+            l.t("等待本轮回复", "Waiting for reply")
+        } else if p.picker {
+            l.t("查看授权内容", "Review authorization")
         } else {
             l.t("选择 Agent 并启动", "Choose agents and start")
         },
     );
     offer["agentRelay"] = json!(r.proposal);
     offer["enabled"] = json!(!r.started);
-    out.push(offer);
     if !r.started {
-        out.push(button("withdrawRelay", l.t("返回任务", "Back to task")));
-    } else {
-        out.push(note(l.t(
-            "请保留侧栏和关联文件。工具授权在原生会话中处理。",
-            "Keep this panel and the tracked file open. Tool approvals remain in the agent tab.",
-        )));
-    }
-    let route = crate::store::Route {
-        task: t.id,
-        ..Default::default()
-    };
-    for msg in db.messages(route, 0, i64::MAX, 3)? {
         out.push(label(
-            format!("{} · v{}", l.speaker(&msg.author), msg.revision),
-            "caption",
-            "secondary",
+            l.t("等待授权", "Awaiting authorization"),
+            "strong",
+            "accent",
         ));
-        out.push(body(&short(&msg.text, 200)));
+        out.push(body(&t.criteria));
+        out.push(note(l.t("共享目标、验收条件、文件快照、已记录的讨论和每轮最终回复。私聊和草稿不会共享。",
+          "Share the goal, checks, file snapshots, saved discussion and final replies. Private messages and drafts stay out.")));
+        out.push(note(l.t("最多 3 轮或 15 分钟，关闭侧栏即停止。审查通过后由你验收。",
+          "Up to 3 rounds or 15 minutes. Closing the panel stops the run. You decide whether to accept.")));
+        out.push(row(vec![
+            offer,
+            button("withdrawRelay", l.t("返回任务", "Back to task")),
+        ]));
+    } else {
+        let status = match (r.role(), step) {
+            (Role::Build, 1) => l.t("正在实现", "Implementing"),
+            (Role::Build, _) => l.t("正在返工", "Revising"),
+            (Role::Review, 2) => l.t("正在审查", "Reviewing"),
+            (Role::Review, _) => l.t("正在复审", "Reviewing changes"),
+        };
+        out.push(label(
+            format!("{} {}/3 · {status}", l.t("轮次", "Round"), step.div_ceil(2)),
+            "strong",
+            "accent",
+        ));
+        out.push(note(l.t(
+            "请保留侧栏和关联文件。工具授权在各自的会话中处理。",
+            "Keep this panel and the file open. Check each agent tab for tool requests.",
+        )));
+        out.push(offer);
+        timeline(&mut out, p, db, t, l)?;
     }
     Ok(out)
 }
 
-fn overview(out: &mut Vec<Value>, p: &Panel, t: &Task, l: Lang, summary: Option<&str>) {
-    out.push(note(l.t("验收条件", "Acceptance criteria")));
-    out.push(body(&t.criteria));
-    if let Some(file) = &t.file {
-        out.push(note(format!("{} · v0 → v{}", file.path, t.revision)));
-    }
-    if t.ready() && !t.accepted {
-        out.push(banner(
-            l.t(
-                "本版复审通过。请核对改动，再由你决定是否验收。",
-                "Review passed. Inspect the changes and decide whether to accept.",
-            ),
-            "success",
-        ));
-    }
-    if let Some(review) = summary {
-        out.push(note(l.t("复审意见", "Final review")));
-        out.push(body(&short(review, 240)));
-        if review.chars().count() > 240 {
-            out.push(note(l.t(
-                "在讨论里查看完整意见。",
-                "Open Discussion for the full review.",
-            )));
+fn timeline(out: &mut Vec<Value>, p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<()> {
+    let route = crate::store::Route {
+        task: t.id,
+        ..Default::default()
+    };
+    for m in db
+        .messages(route, 0, i64::MAX, 6)?
+        .into_iter()
+        .filter(|m| m.author != "user")
+    {
+        let (name, tone) = match (m.author.as_str(), m.text.lines().next().unwrap_or_default()) {
+            ("review", v) if v == format!("PASS v{}", m.revision) => {
+                (l.t("审查通过", "Review passed"), "success")
+            }
+            ("review", v) if v == format!("REVISE v{}", m.revision) => {
+                (l.t("需要返工", "Changes requested"), "warning")
+            }
+            _ => (l.speaker(&m.author), "secondary"),
+        };
+        let content = vec![
+            label(format!("{name} · v{}", m.revision), "caption", tone),
+            body(&short(&m.text, 180)),
+        ];
+        if p.picker {
+            out.push(group("card", content))
+        } else {
+            out.extend(content)
         }
     }
-    if t.changed() {
-        out.push(button(p.action("diff"), l.t("查看差异", "View diff")));
-    }
+    Ok(())
+}
+
+fn overview(out: &mut Vec<Value>, p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<()> {
+    out.push(label(
+        l.t("验收条件", "Acceptance criteria"),
+        "strong",
+        "secondary",
+    ));
+    out.push(body(&t.criteria));
     if t.accepted {
         out.push(banner(
             l.t(
@@ -499,50 +711,86 @@ fn overview(out: &mut Vec<Value>, p: &Panel, t: &Task, l: Lang, summary: Option<
             ),
             "success",
         ));
-    } else if t.paused {
-        out.push(primary(p.action("resume"), l.t("继续任务", "Resume task")));
-    } else {
-        if p.relays && t.file.is_some() && !t.ready() {
-            out.push(primary(
-                p.action("auto"),
-                l.t("自动协作", "Automatic collaboration"),
-            ));
-            out.push(note(l.t("先保存并打开关联文件。启动后只使用已记录的讨论，自动实现、审查和返工，验收由你决定。",
-                "Save and open the tracked file. Use saved discussion only. Agents implement, review and revise. You decide whether to accept.")));
-        }
-        let capture = if t.ready() { button } else { primary };
-        out.push(capture(
-            p.action("capture"),
-            if t.file.is_some() {
-                l.t("记录新版本", "Capture revision")
-            } else {
-                l.t("记录文件基线", "Capture baseline")
-            },
+    }
+    if t.ready() && !t.accepted {
+        out.push(banner(
+            l.t(
+                "本版复审通过。请核对差异，再决定是否验收。",
+                "Review passed. Inspect the changes and decide whether to accept.",
+            ),
+            "success",
         ));
-        out.push(note(l.t(
-            "在前台打开同一文件再记录或验收。比较包含未保存的修改。",
-            "Keep the same file active to capture or accept it. Includes unsaved edits.",
-        )));
-        if t.reviewed {
-            if p.confirm == Some((t.id, t.epoch)) {
-                out.push(banner(l.t("请核实审查意见、测试结果及当前文件。验收只针对这一版。","Check feedback, test results and the active file. Acceptance applies only to this version."),"warning"));
-                out.push(row(vec![
-                    primary(p.action("accept"), l.t("确认验收", "Confirm acceptance")),
-                    button(p.action("dismiss"), l.t("取消", "Cancel")),
-                ]));
-            } else {
-                out.push(primary(
-                    p.action("check"),
-                    l.t("验收本版", "Accept revision"),
-                ));
-            }
-        } else if t.changed() {
-            out.push(note(l.t(
-                "在讨论区交给审查成员，分享回复后可由你验收。",
-                "Hand off to Reviewer in Discussion. Share the reply before accepting.",
-            )));
+        if let Some(summary) = db.review_summary(t)? {
+            out.push(body(&short(&summary, 240)));
         }
-        out.push(button(p.action("pause"), l.t("停止交接", "Stop handoffs")));
+    }
+    let mut actions = vec![];
+    if t.changed() {
+        actions.push(button(p.action("diff"), l.t("查看差异", "View diff")));
+    }
+    if t.reviewed && t.active() {
+        if p.confirm == Some((t.id, t.epoch)) {
+            out.push(banner(l.t("请核实审查意见、测试结果和当前文件。仅验收这一版，不会提交或合并。","Check the feedback, tests and file. Acceptance applies only to this version, without committing or merging."),"warning"));
+            actions.push(primary(
+                p.action("accept"),
+                l.t("确认验收", "Confirm acceptance"),
+            ));
+            actions.push(button(p.action("dismiss"), l.t("取消", "Cancel")));
+        } else {
+            actions.push(primary(
+                p.action("check"),
+                l.t("验收本版", "Accept revision"),
+            ));
+        }
+    }
+    if !actions.is_empty() {
+        out.push(row(actions));
+    }
+    if t.ready() || t.accepted {
+        timeline(out, p, db, t, l)?;
+    }
+    if t.active() {
+        if t.file.is_some() || !p.relays {
+            out.push(button(
+                p.action("capture"),
+                if t.file.is_some() {
+                    l.t("记录新版本", "Capture revision")
+                } else {
+                    l.t("记录文件基线", "Capture baseline")
+                },
+            ));
+            out.push(note(l.t("手动修改后，在前台打开同一文件再记录。新版本需要重新审查。","After manual edits, open the same file and capture it. New revisions need a new review.")));
+        }
+        out.push(button(p.action("pause"), l.t("暂停任务", "Pause task")));
+    }
+    if p.picker {
+        let mut archive = Vec::new();
+        for (role, action, text) in [
+            (
+                Role::Build,
+                "archive-build",
+                l.t("旧版实现私聊", "Previous builder notes"),
+            ),
+            (
+                Role::Review,
+                "archive-review",
+                l.t("旧版审查私聊", "Previous reviewer notes"),
+            ),
+        ] {
+            let route = crate::store::Route {
+                task: t.id,
+                who: role,
+                private: true,
+                member: None,
+            };
+            if !db.messages(route, 0, i64::MAX, 1)?.is_empty() {
+                archive.push(button(p.action(action), text));
+            }
+        }
+        if !archive.is_empty() {
+            out.push(row(archive));
+        }
     }
     out.push(button("refresh", l.t("刷新任务", "Refresh task")));
+    Ok(())
 }

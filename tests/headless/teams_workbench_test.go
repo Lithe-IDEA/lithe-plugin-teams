@@ -206,24 +206,34 @@ func TestTeamsWorkbench(t *testing.T) {
 					return !v.session.Busy()
 				})
 			}
-			checkRecipient := func(want string) {
-				t.Helper()
-				for _, node := range getView().session.View() {
-					if node.ID == "member.t1" && string(node.Value) == fmt.Sprintf("%q", want) {
-						return
-					}
-				}
-				t.Fatalf("member selector did not switch to %s", want)
-			}
 			click := func(en, zh string) {
 				t.Helper()
 				h.sendNamed(local(en, zh))
 				idle()
-				switch en {
-				case "Reviewer":
-					checkRecipient("review")
-				case "Builder":
-					checkRecipient("build")
+			}
+			assign := func(review bool) {
+				t.Helper()
+				click("Assign", "手动交办")
+				slot := 0
+				if review {
+					slot = 1
+					click("Choose Demo Agent · Reviewer", "选择 示例 Agent · 负责审查")
+				} else {
+					click("Choose Demo Agent · Builder", "选择 示例 Agent · 负责实现")
+				}
+				wait(local("Preview draft", "预览交办"))
+				view := getView()
+				if view.pair == nil || view.pair.targets[0] == view.pair.targets[1] {
+					t.Fatal("one provider must have two independent slots")
+				}
+				click("Preview draft", "预览交办")
+				wait(local("Open draft", "打开草稿"))
+				if len(a.prompts.queue) != 1 || !a.prompts.queue[0].fixed || !strings.Contains(a.prompts.queue[0].text, local("Builder", "实现")) && !review {
+					t.Fatal("wrong draft or unlocked destination")
+				}
+				rendered, err := json.Marshal(view.session.View())
+				if err != nil || !strings.Contains(string(rendered), view.pair.targets[slot]) {
+					t.Fatal("the chosen participant was lost")
 				}
 			}
 			fill := func(label, value string) {
@@ -299,16 +309,16 @@ func TestTeamsWorkbench(t *testing.T) {
 			wait(local("Creating the task adds", "创建时将把这段选区"))
 			shot("selection")
 			click("Create task", "创建任务")
-			wait(local("Prepare handoff", "准备交接"))
-			click("Quote selection", "引用选区")
+			wait(local("Start collaboration", "开始自动协作"))
+			shot("start")
+			click("Quote code", "引用选区")
 			wait(local("Remove quote", "取消引用"))
 			click("Remove quote", "取消引用")
 			fill(local("Message", "消息"), local("Check repeated queries too.", "补一个同词重搜用例。"))
-			click("Prepare handoff", "准备交接")
-			wait(local("Review draft", "检查草稿"))
+			click("Add to chat", "加入讨论")
+			wait(local("Check repeated queries too.", "补一个同词重搜用例。"))
 			shot("discussion")
-			click("Review draft", "检查草稿")
-			wait(local("Open draft", "打开草稿"))
+			assign(false)
 			shot("review")
 			if fake.count("agents.start") != 0 {
 				t.Fatal("agent started before choice")
@@ -356,20 +366,28 @@ func TestTeamsWorkbench(t *testing.T) {
 			}
 			shot("received")
 			collect("handoff")
-			click("Private", "私聊")
-			wait(local("Only this member", "仅本成员可见"))
+			click("Private chat with Demo Agent · Builder", "私聊 示例 Agent · 负责实现")
+			wait(local("Preview", "预览私信"))
 			longNote := local(". The UI should handle late responses locally. Please compare two sequences. First, type a search and clear the field before the request returns. Second, search for the same word again immediately. The first response may arrive last, even when both requests carry identical text. Confirm that the second request alone updates the list. Use a controlled promise for each request so both completion orders can be tested without a network or a fixed sleep.",
 				"，先在搜索组件内处理旧请求。请核对两个场景。第一，输入关键词，等请求发出后立即清空输入框。旧响应返回时，结果区应当保持为空。第二，再次输入完全相同的关键词，先返回后发出的请求，随后再返回最初的请求。最后显示的内容必须属于第二次搜索。两次请求的关键词相同，返回的内容却可能不同。可以在回归测试中为它们分别准备两组可区分的结果，让测试直接决定两个请求的完成顺序。请分别验证新请求先完成和旧请求先完成两种情况，避免依赖网络、计时器和本地机器速度。保留原有错误提示与加载状态，确保清空输入框后不会一直显示加载中。")
 			fill(local("Message", "消息"), secret+longNote+" ✓")
-			click("Save locally", "仅记录")
+			click("Save note", "仅保存")
 			wait(secret)
 			click("Read more", "全文")
 			wait("✓")
 			click("Back", "返回")
 			fill(local("Message", "消息"), local("Can we test an empty query?", "能再测一下空关键词吗？"))
 			shot("private")
-			click("Discussion", "讨论")
-			wait(local("Team history", "讨论记录"))
+			click("Preview", "预览私信")
+			wait(local("Open draft", "打开草稿"))
+			if len(a.prompts.queue) != 1 || !a.prompts.queue[0].fixed || !strings.Contains(a.prompts.queue[0].text, secret) || strings.Contains(a.prompts.queue[0].text, reply) {
+				t.Fatal("incorrect private preview")
+			}
+			h.sendNamed(local("Cancel", "取消"))
+			click("Back to editing", "返回编辑")
+			wait(local("Can we test an empty query?", "能再测一下空关键词吗？"))
+			click("Team chat", "团队讨论")
+			wait(local("Add to chat", "加入讨论"))
 			if h.shows(secret) {
 				t.Fatal("private message entered discussion")
 			}
@@ -385,7 +403,7 @@ func TestTeamsWorkbench(t *testing.T) {
 			}
 			v1 := "let query = \"\"\n" + strings.Replace(strings.Replace(src, "  if (!q)", "  query = q\n  if (!q)", 1), "show(rows)", "if (q === query) show(rows)", 1)
 			edit(v1)
-			click("Task", "任务")
+			click("Details", "任务详情")
 			wait(local("Capture revision", "记录新版本"))
 			click("Capture revision", "记录新版本")
 			wait(local("Needs review", "待审查"))
@@ -395,17 +413,12 @@ func TestTeamsWorkbench(t *testing.T) {
 				t.Fatal("diff altered buffer")
 			}
 			shot("diff")
-			click("Discussion", "讨论")
-			click("Reviewer", "审查")
-			wait(local("Prepare handoff", "准备交接"))
-			click("Prepare handoff", "准备交接")
-			wait(local("Review draft", "检查草稿"))
+			click("Back to chat", "返回讨论")
+			assign(true)
 			fake.mu.Lock()
 			fake.answers["agents.start"] = "{\"session\":\"s2\"}"
 			fake.answers["agents.prompt"] = "{\"turn\":9}"
 			fake.mu.Unlock()
-			click("Review draft", "检查草稿")
-			wait(local("Open draft", "打开草稿"))
 			h.sendNamed(local("Open draft", "打开草稿"))
 			h.await("second role on the same provider", func() bool { return a.currentConversation() != nil && a.currentConversation() != c })
 			reviewer := a.currentConversation()
@@ -423,11 +436,7 @@ func TestTeamsWorkbench(t *testing.T) {
 			h.sendNamed(local("Share this reply", "仅分享此回复"))
 			wait(local("Feedback received", "已收到审查意见"))
 			shot("reviewed")
-			click("Builder", "实现")
-			click("Prepare handoff", "准备交接")
-			wait(local("Review draft", "检查草稿"))
-			click("Review draft", "检查草稿")
-			wait(local("Open draft", "打开草稿"))
+			assign(false)
 			h.sendNamed(local("Open draft", "打开草稿"))
 			h.await("review returned to original builder", func() bool {
 				return a.selectedAgentTab(p.docs.group) == c && a.currentConversation() == c && strings.Contains(c.prompt, feedback)
@@ -438,7 +447,7 @@ func TestTeamsWorkbench(t *testing.T) {
 			shot("rework")
 			v2 := "let requestId = 0\n" + strings.Replace(strings.Replace(src, "  if (!q)", "  const id = ++requestId\n  if (!q)", 1), "show(rows)", "if (id === requestId) show(rows)", 1)
 			edit(v2)
-			click("Task", "任务")
+			click("Details", "任务详情")
 			click("Accept revision", "验收本版")
 			h.sendNamed(local("Confirm acceptance", "确认验收"))
 			h.await("recheck rejected changed buffer", func() bool { return getView().session.Err() != nil })
@@ -450,12 +459,8 @@ func TestTeamsWorkbench(t *testing.T) {
 			}
 			shot("revision")
 			collect("review")
-			click("Discussion", "讨论")
-			click("Reviewer", "审查")
-			click("Prepare handoff", "准备交接")
-			wait(local("Review draft", "检查草稿"))
-			click("Review draft", "检查草稿")
-			wait(local("Open draft", "打开草稿"))
+			click("Back to chat", "返回讨论")
+			assign(true)
 			h.sendNamed(local("Open draft", "打开草稿"))
 			h.await("new revision in reviewer tab", func() bool {
 				return a.selectedAgentTab(p.docs.group) == reviewer && a.currentConversation() == reviewer && strings.Contains(reviewer.prompt, "requestId")
@@ -472,7 +477,7 @@ func TestTeamsWorkbench(t *testing.T) {
 			wait(local("Feedback received", "已收到审查意见"))
 			a.selectDocument(p, d.id)
 			h.redraw()
-			click("Task", "任务")
+			click("Details", "任务详情")
 			click("Accept revision", "验收本版")
 			click("Confirm acceptance", "确认验收")
 			wait(local("This version was accepted", "仅此版本已验收"))

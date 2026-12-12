@@ -15,6 +15,34 @@ pub struct Pending {
     pub more: bool,
 }
 
+impl Pending {
+    pub fn stage(&mut self, db: &Store, body: String, lang: Lang) -> Result<()> {
+        let input = clean(body.trim());
+        if input.is_empty() {
+            return Ok(());
+        }
+        if self.more || input.chars().count() > 8192 {
+            return Err(Fault::TooLarge);
+        }
+        let label = if self.ticket.route.private {
+            lang.t("本次私信", "Private message")
+        } else {
+            lang.t("本次补充", "Additional message")
+        };
+        writeln!(self.draft.text, "\n{label}\n{input}").unwrap();
+        if self.draft.text.chars().count() > MAX_DRAFT {
+            return Err(Fault::TooLarge);
+        }
+        let last = db
+            .messages(self.ticket.route, 0, i64::MAX, 1)?
+            .first()
+            .map_or(0, |m| m.id);
+        self.ticket.staged = Some((last, input));
+        self.count += 1;
+        Ok(())
+    }
+}
+
 fn heading(message: &Message, lang: Lang) -> String {
     format!(
         "#{} · v{} · {}\n",
@@ -155,9 +183,11 @@ pub fn prepare(db: &Store, task: &Task, route: Route, lang: Lang, replay: bool) 
             revision: task.revision,
             next,
             review: review && !more,
+            staged: None,
         },
         draft: AgentDraft {
             thread: route.thread(),
+            recipient: route.target(),
             text,
         },
         more,

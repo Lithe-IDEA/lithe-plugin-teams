@@ -146,6 +146,7 @@ impl Relay {
             task: t.id,
             private: false,
             who: role,
+            member: None,
         };
         let messages = db.messages(
             route,

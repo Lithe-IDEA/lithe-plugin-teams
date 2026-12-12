@@ -2,7 +2,7 @@ use crate::editor::Editor;
 use crate::handoff::{prepare, Pending};
 use crate::lang::{clean, short, Fault, Lang, Result};
 use crate::relay::{Outcome, Relay};
-use crate::store::{File, Role, Route, Store, Task};
+use crate::store::{File, Member, Role, Route, Store, Task};
 use crate::view;
 use lithe_plugin_sdk::view::{ViewEvent, ViewEventKind as Kind, ViewResult, ViewSurface};
 use lithe_plugin_sdk::{Context, FunctionError, Value};
@@ -60,6 +60,7 @@ impl Teams {
             let mut db = Store::open(&directory)?;
             let mut p = Panel::new(directory, event.agent_drafts);
             p.relays = event.agent_relays;
+            p.picker = event.agent_picker;
             if let Some((id, _)) = db.tasks(i64::MAX)?.first() {
                 p.open_saved(&db.task(*id)?);
             }
@@ -101,6 +102,12 @@ impl Teams {
                 panel.stop_pair(&db)?;
             }
             panel.relays = event.agent_relays;
+            if panel.picker != event.agent_picker {
+                panel.picker = event.agent_picker;
+                panel.pending.clear();
+                // Never relabel private role-only data with a new agent's name.
+                panel.room();
+            }
             let node = event.node.as_deref().unwrap_or("");
             let value = event.value.as_ref().and_then(Value::as_str).unwrap_or("");
             match event.kind {
@@ -147,6 +154,8 @@ pub struct Panel {
     directory: PathBuf,
     pub supported: bool,
     pub relays: bool,
+    pub picker: bool,
+    pub manual: bool,
     pub relay: Option<Relay>,
     pub landing: bool,
     pub goal: String,
@@ -188,6 +197,16 @@ impl Panel {
         }
         let task = db.task(self.route.task)?;
         self.displayed = Some((task.id, task.epoch));
+        // An expired assignment must not leave its old recipient selected for
+        // the next revision. Room input is shared across public assignments.
+        if self.manual
+            && self
+                .pending
+                .get(&self.route)
+                .is_some_and(|p| p.ticket.epoch != task.epoch)
+        {
+            self.room();
+        }
         self.pending
             .retain(|route, p| route.task != task.id || p.ticket.epoch == task.epoch);
         Ok(ViewResult::View(view::task(self, db, &task, lang)?))
@@ -203,9 +222,12 @@ impl Panel {
     fn stop_pair(&mut self, db: &Store) -> Result<()> {
         if let Some(r) = &self.relay {
             r.stop(db)?;
+            self.overview = r.started;
+            if r.started {
+                self.room();
+            }
         }
         self.relay = None;
-        self.overview = true;
         Ok(())
     }
 
@@ -243,7 +265,11 @@ impl Panel {
         match result {
             Ok(Outcome::Continue) => (),
             Ok(_) => {
-                self.stop_pair(db)?;
+                // The final step has already ended the lease. Always leave a
+                // private channel before showing shared evidence for the run.
+                self.relay = None;
+                self.room();
+                self.overview = true;
                 self.confirm = None;
             }
             Err(err) => {
@@ -270,7 +296,84 @@ impl Panel {
     }
 
     pub fn composer(&self) -> Option<&Composer> {
-        self.composers.get(&self.route)
+        self.composers.get(&self.composer_route(self.route))
+    }
+
+    fn composer_route(&self, mut route: Route) -> Route {
+        if route.member.is_some() {
+            // An unsaved room note has no recipient. A private note follows
+            // its person, even when that person takes the other role.
+            route.who = Role::Build;
+            if !route.private {
+                route.member = None;
+            }
+        }
+        route
+    }
+
+    fn room(&mut self) {
+        self.route = Route {
+            task: self.route.task,
+            ..Default::default()
+        };
+        self.manual = false;
+        self.detail = None;
+        self.before = i64::MAX;
+    }
+
+    fn target(&mut self, value: &str, private: bool) -> Result<()> {
+        if value == "room" && private {
+            // Retain a manual handoff while changing channels.
+            if let Some(route) = self
+                .pending
+                .keys()
+                .find(|r| r.task == self.route.task && !r.private)
+                .copied()
+            {
+                self.route = route;
+                self.manual = true;
+            } else {
+                self.room();
+            }
+        } else {
+            let (slot, key) = value.split_once('.').ok_or(Fault::Invalid)?;
+            let role = match slot {
+                "first" => Role::Build,
+                "second" => Role::Review,
+                _ => return Err(Fault::Invalid),
+            };
+            let member = Member::parse(key)?;
+            self.route = Route {
+                task: self.route.task,
+                private,
+                who: role,
+                member: Some(member),
+            };
+            self.manual = !private;
+        }
+        self.overview = false;
+        self.before = i64::MAX;
+        Ok(())
+    }
+
+    fn pair_changed(&mut self, value: &str) -> Result<()> {
+        let (first, second) = value.split_once('.').ok_or(Fault::Invalid)?;
+        let keys = [Member::parse(first)?, Member::parse(second)?];
+        if keys[0] == keys[1] {
+            return Err(Fault::Invalid);
+        }
+        // A changed assignment invalidates an old proposal, never its input.
+        self.pending.clear();
+        if let Some(m) = self.route.member {
+            if m == keys[0] {
+                self.route.who = Role::Build;
+            } else if m == keys[1] {
+                self.route.who = Role::Review;
+            } else {
+                self.room();
+            }
+        }
+        Ok(())
     }
 
     pub fn action(&self, action: &str) -> String {
@@ -278,7 +381,13 @@ impl Panel {
         // host restores the previous local choice when returning to a route.
         // Composer inputs and delivery actions, by contrast, belong to one route.
         match action {
-            "tab" | "member" => format!("{action}.t{}", self.route.task),
+            "tab" | "member" | "pair" | "audience" | "assignee" => {
+                format!("{action}.t{}", self.route.task)
+            }
+            "body" => format!("body.{}", self.composer_route(self.route).thread()),
+            _ if action.starts_with("quote-") || action.starts_with("full-") => {
+                format!("{action}.t{}", self.route.task)
+            }
             _ => format!("{action}.{}", self.route.thread()),
         }
     }
@@ -297,6 +406,7 @@ impl Panel {
             ..Route::default()
         };
         self.overview = false;
+        self.manual = false;
         self.confirm = None;
         self.before = i64::MAX;
         self.task_before = i64::MAX;
@@ -315,9 +425,18 @@ impl Panel {
                 "criteria" => self.criteria = clean(value),
                 _ => (),
             }
-        } else if node == self.action("body") {
-            self.composers.entry(self.route).or_default().body = clean(value);
-        } else if node == self.action("tab") {
+        } else if node == self.action("body") && !self.pending.contains_key(&self.route) {
+            self.composers
+                .entry(self.composer_route(self.route))
+                .or_default()
+                .body = clean(value);
+        } else if self.picker && node == self.action("pair") {
+            self.pair_changed(value)?;
+        } else if self.picker && node == self.action("audience") {
+            self.target(value, true)?;
+        } else if self.picker && self.manual && node == self.action("assignee") {
+            self.target(value, false)?;
+        } else if !self.picker && node == self.action("tab") {
             match value {
                 "task" => self.overview = true,
                 "room" | "private" => {
@@ -327,7 +446,7 @@ impl Panel {
                 _ => return Err(Fault::Invalid),
             }
             self.before = i64::MAX;
-        } else if node == self.action("member") {
+        } else if !self.picker && node == self.action("member") {
             self.route.who = match value {
                 "build" => Role::Build,
                 "review" => Role::Review,
@@ -414,7 +533,13 @@ impl Panel {
         if self.displayed != Some((task.id, task.epoch)) {
             return Err(Fault::Stale);
         }
-        let Some(action) = node.strip_suffix(&format!(".{}", route.thread())) else {
+        let Some(action) = node
+            .strip_suffix(&format!(".{}", route.thread()))
+            .or_else(|| {
+                node.strip_suffix(&format!(".t{}", route.task))
+                    .filter(|s| s.starts_with("quote-") || s.starts_with("full-"))
+            })
+        else {
             return Ok(());
         };
         let confirmation = self.confirm.take();
@@ -433,6 +558,36 @@ impl Panel {
             return Ok(());
         }
         match action {
+            "details" => self.overview = true,
+            "chat" => {
+                self.overview = false;
+                if self.picker && route.private && route.member.is_none() {
+                    self.room();
+                }
+            }
+            "archive-build" | "archive-review" if self.picker => {
+                self.route = Route {
+                    task: route.task,
+                    private: true,
+                    who: if action == "archive-build" {
+                        Role::Build
+                    } else {
+                        Role::Review
+                    },
+                    member: None,
+                };
+                self.before = i64::MAX;
+                self.manual = false;
+                self.overview = false;
+            }
+            "pending" => {
+                if let Some(next) = self.pending.keys().find(|r| r.task == task.id).copied() {
+                    self.route = next;
+                    self.manual = !next.private && self.picker;
+                    self.overview = false;
+                    self.before = i64::MAX;
+                }
+            }
             "diff" => editor.diff(&task)?,
             "older" => {
                 if let Some(m) = db.messages(route, 0, self.before, view::PAGE)?.first() {
@@ -451,13 +606,15 @@ impl Panel {
                     )
                     .into();
             }
-            "auto" if self.relays && self.overview => {
+            "auto" if self.relays && !task.ready() && task.file.is_some() => {
                 if self.pending.keys().any(|k| k.task == task.id) {
                     return Err(Fault::Busy);
                 }
                 let snapshot = editor.relay_snapshot(None)?;
                 self.relay = Some(Relay::prepare(db, &task, snapshot, lang)?);
             }
+            "manual" if self.picker && !route.private => self.manual = true,
+            "cancelManual" if !route.private => self.room(),
             "capture" => {
                 let file = editor.current()?;
                 self.notice = if db.capture(&task, &file)? {
@@ -477,11 +634,22 @@ impl Panel {
             "dismiss" => (),
             "withdraw" => {
                 self.pending.remove(&route);
+                if self.manual {
+                    self.room();
+                }
             }
             "quote" => {
-                self.composers.entry(route).or_default().quote = clean(&editor.selected(lang)?.1)
+                self.composers
+                    .entry(self.composer_route(route))
+                    .or_default()
+                    .quote = clean(&editor.selected(lang)?.1)
             }
-            "remove" => self.composers.entry(route).or_default().quote.clear(),
+            "remove" => self
+                .composers
+                .entry(self.composer_route(route))
+                .or_default()
+                .quote
+                .clear(),
             "post" => self.post(db, &task)?,
             "prepare" | "replay" if self.supported => {
                 self.prepare(db, &task, lang, action == "replay")?
@@ -495,7 +663,10 @@ impl Panel {
                         lang.speaker(&msg.author),
                         short(&msg.text, 4096)
                     );
-                    self.composers.entry(route).or_default().quote = quote;
+                    self.composers
+                        .entry(self.composer_route(route))
+                        .or_default()
+                        .quote = quote;
                 }
             }
         }
@@ -503,26 +674,32 @@ impl Panel {
     }
 
     fn prepare(&mut self, db: &Store, task: &Task, lang: Lang, replay: bool) -> Result<()> {
+        if self.picker && self.route.member.is_none() {
+            return Err(Fault::Invalid);
+        }
         if self.pending.contains_key(&self.route) {
             return Err(Fault::Busy);
         }
         let request = db.atomic(|| {
+            let mut pending = prepare(db, task, self.route, lang, replay)?;
             if let Some(c) = self
                 .composer()
                 .filter(|c| !c.body.trim().is_empty() || !c.quote.is_empty())
             {
-                db.post(task, self.route, &format!("{}\n{}", c.quote, c.body))?;
+                pending.stage(db, format!("{}\n{}", c.quote, c.body), lang)?;
             }
-            prepare(db, task, self.route, lang, replay)
+            Ok(pending)
         })?;
-        self.composers.remove(&self.route);
         self.before = i64::MAX;
         self.pending.insert(self.route, request);
         Ok(())
     }
 
     fn post(&mut self, db: &Store, task: &Task) -> Result<()> {
-        let composer = self.composers.entry(self.route).or_default();
+        let composer = self
+            .composers
+            .entry(self.composer_route(self.route))
+            .or_default();
         let body = format!("{}\n{}", composer.quote, composer.body);
         db.post(task, self.route, &body)?;
         *composer = Composer::default();
@@ -542,8 +719,21 @@ impl Panel {
         };
         match db.receive(&ticket, value) {
             Ok(()) => {
+                let key = self.composer_route(ticket.route);
+                if let Some((_, input)) = &ticket.staged {
+                    if self
+                        .composers
+                        .get(&key)
+                        .is_some_and(|c| format!("{}\n{}", c.quote, c.body).trim() == input)
+                    {
+                        self.composers.remove(&key);
+                    }
+                }
                 if ticket.route == self.route {
                     self.before = i64::MAX;
+                    if self.picker && !ticket.route.private {
+                        self.room();
+                    }
                 }
                 self.notice = format!(
                     "T{} · {} · {}",

@@ -11,7 +11,7 @@ impl Store {
             .0
             .query_row(
                 "SELECT body FROM messages WHERE task=? AND revision=? AND channel='room'
-             AND author='review' ORDER BY id DESC LIMIT 1",
+             AND (author='review' OR author GLOB 'review.*') ORDER BY id DESC LIMIT 1",
                 params![task.id, task.revision],
                 |r| r.get(0),
             )
