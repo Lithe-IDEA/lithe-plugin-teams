@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 0,
+  "id": "io.github.mucheen.lithe-teams",
+  "displayName": "Lithe Teams",
+  "version": "0.1.0",
+  "pluginAPIVersion": 0,
+  "requires": {
+    "backend": 0,
+    "ui": 0
+  },
+  "vendor": {
+    "id": "io.github.mucheen",
+    "displayName": "Mucheen",
+    "signatureRequirement": "publisherPackage"
+  },
+  "permissions": [
+    "backend.launch",
+    "ui.contribute",
+    "workspace.metadata",
+    "documents.read",
+    "editor.open"
+  ],
+  "activationEvents": [
+    "onView:io.github.mucheen.lithe-teams.panel"
+  ],
+  "languages": [],
+  "ui": {
+    "toolWindows": [
+      {
+        "id": "io.github.mucheen.lithe-teams.panel",
+        "title": "Lithe Teams",
+        "placement": "right",
+        "order": 340,
+        "view": {
+          "function": "teams.draw"
+        },
+        "icon": {
+          "host": "plugin"
+        }
+      }
+    ]
+  },
+  "backend": {
+    "launch": {
+      "kind": "packaged",
+      "path": "bin/backend"
+    }
+  }
+}

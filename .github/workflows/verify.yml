@@ -1,0 +1,64 @@
+name: Verify Teams
+on:
+  workflow_dispatch:
+    inputs:
+      desktop_sha:
+        description: Full commit of the compatible Lithe desktop
+        type: string
+        required: true
+      core_sha:
+        description: Full commit of the compatible Lithe Core and SDK
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      LITHE_IDE_DIR: ${{ github.workspace }}/desktop-host
+      LITHE_CORE_RUST_DIR: ${{ github.workspace }}/core-host
+    steps:
+      - name: Require immutable revisions
+        env:
+          DESKTOP_SHA: ${{ inputs.desktop_sha }}
+          CORE_SHA: ${{ inputs.core_sha }}
+        shell: bash
+        run: |
+          [[ "$DESKTOP_SHA" =~ ^[0-9a-f]{40}$ && "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@v7
+        with:
+          path: teams
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: 1lck/Lithe-IDEA
+          ref: ${{ inputs.desktop_sha }}
+          path: desktop-host
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: Lithe-IDEA/Lithe-core-rust
+          ref: ${{ inputs.core_sha }}
+          path: core-host
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: desktop-host/desktop/go.mod
+          cache-dependency-path: desktop-host/desktop/go.sum
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt,clippy
+      - name: Verify package, workspace storage, workbench and log window
+        working-directory: teams
+        run: scripts/verify/verify.sh
+      - name: Save screenshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: teams-macos-ui
+          path: |
+            teams/.artifacts/screens/*.png
+            teams/.artifacts/walkthrough.html
+          include-hidden-files: true
+          if-no-files-found: error

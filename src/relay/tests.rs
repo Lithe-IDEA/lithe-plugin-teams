@@ -1,0 +1,200 @@
+use super::*;
+use crate::store::{File, Role};
+
+fn snapshot(text: &str, version: u64) -> Snapshot {
+    Snapshot {
+        id: "d1".into(),
+        version,
+        file: File {
+            path: "src/search.mjs".into(),
+            text: text.into(),
+        },
+    }
+}
+fn run() -> (Store, Relay) {
+    let db = Store::memory();
+    let doc = snapshot("original", 0);
+    let id = db
+        .create("Fix search", "Last request wins", Some(&doc.file))
+        .unwrap();
+    let t = db.task(id).unwrap();
+    db.post(
+        &t,
+        Route {
+            task: id,
+            private: true,
+            who: Role::Build,
+        },
+        "secret-marker",
+    )
+    .unwrap();
+    db.post(
+        &t,
+        Route {
+            task: id,
+            ..Route::default()
+        },
+        "public input",
+    )
+    .unwrap();
+    let r = Relay::prepare(&db, &t, doc, Lang::default()).unwrap();
+    assert!(!r.started);
+    assert!(!r.proposal.text.contains("secret-marker"));
+    assert!(r.proposal.text.contains("public input"));
+    (db, r)
+}
+
+#[test]
+fn pass_after_rework_only_enables_user_acceptance() {
+    let (db, mut r) = run();
+    assert_eq!(
+        r.reply(&db, snapshot("v1", 1), "answer", Lang::default()),
+        Err(Fault::Stale)
+    );
+    r.start(&db, snapshot("original", 0)).unwrap();
+    assert_eq!(
+        r.reply(&db, snapshot("v1", 1), "edit", Lang::default()),
+        Ok(Outcome::Continue)
+    );
+    assert!(r.proposal.text.contains("current"));
+    assert!(!r.proposal.text.contains("secret-marker"));
+    assert_eq!(
+        r.reply(
+            &db,
+            snapshot("v1", 1),
+            "REVISE v1\nretry repeated inputs",
+            Lang::default()
+        ),
+        Ok(Outcome::Continue)
+    );
+    assert!(r.proposal.text.contains("retry repeated inputs"));
+    assert!(!r.proposal.text.contains("public input"));
+    assert!(!db.task(1).unwrap().reviewed);
+    r.reply(&db, snapshot("v2", 2), "fixed", Lang::default())
+        .unwrap();
+    assert_eq!(
+        r.reply(&db, snapshot("v2", 2), "PASS v2\nchecked", Lang::default()),
+        Ok(Outcome::Ready)
+    );
+    let t = db.task(1).unwrap();
+    assert!(t.reviewed && !t.accepted && t.ready());
+    assert_eq!(t.revision, 2);
+    assert!(db.accept(&t, &snapshot("drift", 3).file).is_err());
+    db.accept(&t, &snapshot("v2", 2).file).unwrap();
+    assert!(db.task(1).unwrap().accepted);
+}
+
+#[test]
+fn ambiguous_old_or_wrong_version_never_unlocks_acceptance() {
+    for verdict in [
+        "PASS v0",
+        "PASS v2",
+        "passed",
+        "PASS v1 but revise",
+        "PASS v1\nREVISE v1",
+        "PASS v1",
+    ] {
+        let (db, mut r) = run();
+        r.start(&db, snapshot("original", 0)).unwrap();
+        r.reply(&db, snapshot("candidate", 1), "one", Lang::default())
+            .unwrap();
+        assert_eq!(
+            r.reply(&db, snapshot("candidate", 1), verdict, Lang::default()),
+            Ok(Outcome::Unclear),
+            "{verdict}"
+        );
+        assert!(!db.task(1).unwrap().reviewed);
+    }
+}
+
+#[test]
+fn revoked_and_stale_runs_cannot_publish_new_messages() {
+    let (db, mut r) = run();
+    let mut competing = Relay::prepare(
+        &db,
+        &db.task(1).unwrap(),
+        snapshot("original", 0),
+        Lang::default(),
+    )
+    .unwrap();
+    assert!(r.start(&db, snapshot("different", 1)).is_err());
+    r.start(&db, snapshot("original", 0)).unwrap();
+    assert!(competing.start(&db, snapshot("original", 0)).is_err());
+    let now = db.task(1).unwrap();
+    assert!(now.running());
+    assert!(db
+        .post(
+            &now,
+            Route {
+                task: 1,
+                ..Route::default()
+            },
+            "injection"
+        )
+        .is_err());
+    r.stop(&db).unwrap();
+    assert!(r
+        .reply(&db, snapshot("late", 1), "late", Lang::default())
+        .is_err());
+    assert!(!db.task(1).unwrap().running());
+    assert_eq!(db.task(1).unwrap().revision, 0);
+    assert_eq!(
+        db.messages(
+            Route {
+                task: 1,
+                ..Route::default()
+            },
+            0,
+            i64::MAX,
+            10
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn reviewer_edits_and_no_op_implementation_stop_the_pair() {
+    let (db, mut r) = run();
+    r.start(&db, snapshot("original", 0)).unwrap();
+    assert_eq!(
+        r.reply(&db, snapshot("original", 0), "unchanged", Lang::default()),
+        Ok(Outcome::Unchanged)
+    );
+    let (db, mut r) = run();
+    r.start(&db, snapshot("original", 0)).unwrap();
+    r.reply(&db, snapshot("change", 1), "done", Lang::default())
+        .unwrap();
+    assert_eq!(
+        r.reply(&db, snapshot("change", 2), "PASS v1\nOK", Lang::default()),
+        Err(Fault::Changed)
+    );
+    assert!(!db.task(1).unwrap().reviewed);
+}
+
+#[test]
+fn three_reviews_exhaust_the_grant() {
+    let (db, mut r) = run();
+    r.start(&db, snapshot("original", 0)).unwrap();
+    for ver in 1..=3 {
+        let v = ver.to_string();
+        r.reply(&db, snapshot(&v, ver), "done", Lang::default())
+            .unwrap();
+        let reply = format!("REVISE v{ver}\nfix it");
+        let result = r
+            .reply(&db, snapshot(&v, ver), &reply, Lang::default())
+            .unwrap();
+        assert_eq!(
+            result,
+            if ver < 3 {
+                Outcome::Continue
+            } else {
+                Outcome::Limit
+            }
+        );
+    }
+    assert_eq!(r.proposal.step, 6);
+    assert!(!db.task(1).unwrap().running());
+    assert!(!db.task(1).unwrap().reviewed);
+}

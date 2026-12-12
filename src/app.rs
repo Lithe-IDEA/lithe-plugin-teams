@@ -1,0 +1,579 @@
+use crate::editor::Editor;
+use crate::handoff::{prepare, Pending};
+use crate::lang::{clean, short, Fault, Lang, Result};
+use crate::relay::{Outcome, Relay};
+use crate::store::{File, Role, Route, Store, Task};
+use crate::view;
+use lithe_plugin_sdk::view::{ViewEvent, ViewEventKind as Kind, ViewResult, ViewSurface};
+use lithe_plugin_sdk::{Context, FunctionError, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+const WINDOW: &str = "io.github.mucheen.lithe-teams.panel";
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub struct Teams {
+    // The host serializes each view's events. An empty slot means an event owns
+    // the state temporarily. No global lock is held while calling the host.
+    views: Mutex<HashMap<(String, u64, String), Option<Panel>>>,
+}
+
+impl Teams {
+    pub fn handle(
+        &self,
+        event: ViewEvent,
+        ctx: &Context,
+    ) -> std::result::Result<ViewResult, FunctionError> {
+        if matches!(event.kind, Kind::Change | Kind::Refresh | Kind::Close) {
+            ctx.suppress_success_diagnostics();
+        }
+        let lang = Lang::new(&event.language);
+        self.dispatch(event, ctx, lang)
+            .map_err(|err| err.report(lang).into())
+    }
+
+    fn dispatch(&self, event: ViewEvent, ctx: &Context, lang: Lang) -> Result<ViewResult> {
+        if ctx.caller().is_some() || event.surface != ViewSurface::ToolWindow(WINDOW.into()) {
+            return Err(Fault::Workspace);
+        }
+        let ws = ctx.workspace_context().ok_or(Fault::Workspace)?;
+        let key = (
+            ws.context_id().to_string(),
+            ws.generation(),
+            event.instance.clone(),
+        );
+        let views = || self.views.lock().map_err(|_| Fault::Storage);
+        if event.kind == Kind::Close {
+            let closed = views()?.remove(&key).flatten();
+            if let Some(panel) = closed {
+                panel.release_closed()?;
+            }
+            return Ok(ViewResult::Unchanged);
+        }
+        let editor = Editor::new(ctx)?;
+        let mut panel = if event.kind == Kind::Open {
+            let directory = editor.directory()?;
+            let mut db = Store::open(&directory)?;
+            let mut p = Panel::new(directory, event.agent_drafts);
+            p.relays = event.agent_relays;
+            if let Some((id, _)) = db.tasks(i64::MAX)?.first() {
+                p.open_saved(&db.task(*id)?);
+            }
+            p.landing = p.route.task == 0;
+            let result = p.render(&mut db, lang)?;
+            if !p.supported {
+                ctx.suppress_success_diagnostics();
+                ctx.diagnostics()
+                    .degraded("function-call", "teams.draftsUnavailable", None)
+                    .map_err(|_| Fault::Workspace)?;
+            }
+            views()?.insert(key, Some(p));
+            return Ok(result);
+        } else {
+            views()?
+                .get_mut(&key)
+                .ok_or(Fault::Stale)?
+                .take()
+                .ok_or(Fault::Busy)?
+        };
+        let result = (|| {
+            if ctx.cancellation().is_cancelled() {
+                return Err(Fault::Cancelled);
+            }
+            if panel.supported != event.agent_drafts {
+                ctx.suppress_success_diagnostics();
+                let log = ctx.diagnostics();
+                if event.agent_drafts {
+                    log.recovered("function-call", "teams.draftsUnavailable", None)
+                } else {
+                    log.degraded("function-call", "teams.draftsUnavailable", None)
+                }
+                .map_err(|_| Fault::Workspace)?;
+                panel.supported = event.agent_drafts;
+                panel.pending.clear();
+            }
+            let mut db = Store::open(&panel.directory)?;
+            if panel.relays && !event.agent_relays {
+                panel.stop_pair(&db)?;
+            }
+            panel.relays = event.agent_relays;
+            let node = event.node.as_deref().unwrap_or("");
+            let value = event.value.as_ref().and_then(Value::as_str).unwrap_or("");
+            match event.kind {
+                Kind::AgentRelayStart | Kind::AgentRelayReply | Kind::AgentRelayStop
+                    if panel.relays =>
+                {
+                    panel.relay_event(&db, &editor, event.kind, node, value, lang)?;
+                }
+                Kind::Click
+                    if node == "withdrawRelay"
+                        && panel.relay.as_ref().is_some_and(|r| !r.started) =>
+                {
+                    panel.stop_pair(&db)?
+                }
+                _ if panel.relay.is_some() => (),
+                Kind::AgentReply if panel.supported => panel.receive(&mut db, node, value, lang)?,
+                Kind::Change => panel.change(node, value)?,
+                Kind::Click => panel.click(&db, &editor, node, lang)?,
+                Kind::Refresh => (),
+                _ => return Ok(ViewResult::Unchanged),
+            }
+            panel.render(&mut db, lang)
+        })();
+        let mut locked = views()?;
+        if let Some(slot) = locked.get_mut(&key).filter(|s| s.is_none()) {
+            *slot = Some(panel);
+        } else {
+            // Close may overtake a slow snapshot call. Never orphan its lease.
+            drop(locked);
+            panel.release_closed()?;
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+pub struct Composer {
+    pub body: String,
+    pub quote: String,
+}
+
+#[derive(Default)]
+pub struct Panel {
+    directory: PathBuf,
+    pub supported: bool,
+    pub relays: bool,
+    pub relay: Option<Relay>,
+    pub landing: bool,
+    pub goal: String,
+    pub criteria: String,
+    pub baseline: Option<File>,
+    pub selection: Option<String>,
+    pub detail: Option<(i64, usize)>,
+    pub route: Route,
+    pub overview: bool,
+    pub pending: HashMap<Route, Pending>,
+    composers: HashMap<Route, Composer>,
+    pub notice: String,
+    pub confirm: Option<(i64, i64)>,
+    pub before: i64,
+    pub task_before: i64,
+    // Prevent a second window's change from silently updating the meaning of a visible button.
+    displayed: Option<(i64, i64)>,
+}
+
+impl Panel {
+    fn new(directory: PathBuf, supported: bool) -> Self {
+        Self {
+            directory,
+            supported,
+            before: i64::MAX,
+            task_before: i64::MAX,
+            ..Self::default()
+        }
+    }
+
+    fn render(&mut self, db: &mut Store, lang: Lang) -> Result<ViewResult> {
+        if self.landing {
+            self.displayed = None;
+            return Ok(ViewResult::View(view::tasks(
+                self,
+                &db.tasks(self.task_before)?,
+                lang,
+            )));
+        }
+        let task = db.task(self.route.task)?;
+        self.displayed = Some((task.id, task.epoch));
+        self.pending
+            .retain(|route, p| route.task != task.id || p.ticket.epoch == task.epoch);
+        Ok(ViewResult::View(view::task(self, db, &task, lang)?))
+    }
+
+    fn release_closed(&self) -> Result<()> {
+        if let Some(run) = self.relay.as_ref().filter(|r| r.started) {
+            run.stop(&Store::open(&self.directory)?)?;
+        }
+        Ok(())
+    }
+
+    fn stop_pair(&mut self, db: &Store) -> Result<()> {
+        if let Some(r) = &self.relay {
+            r.stop(db)?;
+        }
+        self.relay = None;
+        self.overview = true;
+        Ok(())
+    }
+
+    fn relay_event(
+        &mut self,
+        db: &Store,
+        editor: &Editor,
+        kind: Kind,
+        node: &str,
+        value: &str,
+        lang: Lang,
+    ) -> Result<()> {
+        let Some(run) = self.relay.as_mut() else {
+            return Ok(());
+        };
+        if kind == Kind::AgentRelayStop {
+            if run.proposal.run == node {
+                self.stop_pair(db)?;
+            }
+            return Ok(());
+        }
+        if run.node() != node || (kind == Kind::AgentRelayStart) == run.started {
+            return Ok(());
+        }
+        let result = editor
+            .relay_snapshot(Some(&run.proposal.document_id))
+            .and_then(|doc| {
+                if kind == Kind::AgentRelayStart {
+                    run.start(db, doc)?;
+                    Ok(Outcome::Continue)
+                } else {
+                    run.reply(db, doc, value, lang)
+                }
+            });
+        match result {
+            Ok(Outcome::Continue) => (),
+            Ok(_) => {
+                self.stop_pair(db)?;
+                self.confirm = None;
+            }
+            Err(err) => {
+                self.stop_pair(db)?;
+                self.notice = match err {
+                    Fault::TooLarge => lang.t(
+                        "资料过长，已停止自动协作。请缩小范围。",
+                        "The evidence is too large. Narrow the scope before retrying.",
+                    ),
+                    Fault::Changed | Fault::Missing => lang.t(
+                        "文档已变动或关闭，自动协作已停止。请检查文件。",
+                        "The document changed or closed. Check the file before restarting.",
+                    ),
+                    Fault::Stale => lang.t(
+                        "本次授权已过期，未继续自动协作。",
+                        "This authorization expired. The exchange has stopped.",
+                    ),
+                    _ => return Err(err),
+                }
+                .into();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn composer(&self) -> Option<&Composer> {
+        self.composers.get(&self.route)
+    }
+
+    pub fn action(&self, action: &str) -> String {
+        // A selector keeps its identity as its value changes. Otherwise the
+        // host restores the previous local choice when returning to a route.
+        // Composer inputs and delivery actions, by contrast, belong to one route.
+        match action {
+            "tab" | "member" => format!("{action}.t{}", self.route.task),
+            _ => format!("{action}.{}", self.route.thread()),
+        }
+    }
+
+    // Restore a completed review to its decision page, never to an active grant.
+    fn open_saved(&mut self, task: &Task) {
+        self.select(task.id);
+        self.overview = task.ready() || task.accepted;
+    }
+
+    fn select(&mut self, id: i64) {
+        self.landing = false;
+        self.detail = None;
+        self.route = Route {
+            task: id,
+            ..Route::default()
+        };
+        self.overview = false;
+        self.confirm = None;
+        self.before = i64::MAX;
+        self.task_before = i64::MAX;
+    }
+
+    fn change(&mut self, node: &str, value: &str) -> Result<()> {
+        if value.chars().count() > 1024 {
+            return Err(Fault::Invalid);
+        }
+        self.notice.clear();
+        self.confirm = None;
+        self.detail = None;
+        if self.landing {
+            match node {
+                "goal" => self.goal = clean(value),
+                "criteria" => self.criteria = clean(value),
+                _ => (),
+            }
+        } else if node == self.action("body") {
+            self.composers.entry(self.route).or_default().body = clean(value);
+        } else if node == self.action("tab") {
+            match value {
+                "task" => self.overview = true,
+                "room" | "private" => {
+                    self.overview = false;
+                    self.route.private = value == "private";
+                }
+                _ => return Err(Fault::Invalid),
+            }
+            self.before = i64::MAX;
+        } else if node == self.action("member") {
+            self.route.who = match value {
+                "build" => Role::Build,
+                "review" => Role::Review,
+                _ => return Err(Fault::Invalid),
+            };
+            self.before = i64::MAX;
+        }
+        Ok(())
+    }
+
+    fn create(&mut self, db: &Store) -> Result<()> {
+        let id = db.atomic(|| {
+            let id = db.create(&self.goal, &self.criteria, self.baseline.as_ref())?;
+            if let Some(quote) = &self.selection {
+                db.post(
+                    &db.task(id)?,
+                    Route {
+                        task: id,
+                        ..Route::default()
+                    },
+                    quote,
+                )?;
+            }
+            Ok(id)
+        })?;
+        self.goal.clear();
+        self.criteria.clear();
+        self.baseline = None;
+        self.selection = None;
+        self.select(id);
+        Ok(())
+    }
+
+    fn landing_action(
+        &mut self,
+        db: &Store,
+        editor: &Editor,
+        node: &str,
+        lang: Lang,
+    ) -> Result<()> {
+        match node {
+            "create" => self.create(db)?,
+            "attach" => {
+                self.baseline = Some(editor.current()?);
+                self.selection = None;
+            }
+            "selected" => {
+                let (file, quote) = editor.selected(lang)?;
+                self.baseline = Some(file);
+                self.selection = Some(clean(&quote));
+            }
+            "detach" => {
+                self.baseline = None;
+                self.selection = None;
+            }
+            "latest" => self.task_before = i64::MAX,
+            _ => {
+                if let Some(id) = number(node, "open.") {
+                    self.open_saved(&db.task(id)?);
+                } else if let Some(id) = number(node, "older.") {
+                    self.task_before = id;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn click(&mut self, db: &Store, editor: &Editor, node: &str, lang: Lang) -> Result<()> {
+        self.notice.clear();
+        if self.landing {
+            return self.landing_action(db, editor, node, lang);
+        }
+        if node == "tasks" {
+            self.landing = true;
+            self.confirm = None;
+            return Ok(());
+        }
+        if node == "refresh" {
+            self.confirm = None;
+            return Ok(());
+        }
+        let route = self.route;
+        let task = db.task(route.task)?;
+        if self.displayed != Some((task.id, task.epoch)) {
+            return Err(Fault::Stale);
+        }
+        let Some(action) = node.strip_suffix(&format!(".{}", route.thread())) else {
+            return Ok(());
+        };
+        let confirmation = self.confirm.take();
+        if let Some(id) = number(action, "full-") {
+            db.message(route, id)?;
+            self.detail = Some((id, 0));
+            return Ok(());
+        }
+        if let Some((id, page)) = self.detail {
+            self.detail = match action {
+                "prev" => Some((id, page.saturating_sub(1))),
+                "next" => Some((id, page.saturating_add(1))),
+                "back" => None,
+                _ => self.detail,
+            };
+            return Ok(());
+        }
+        match action {
+            "diff" => editor.diff(&task)?,
+            "older" => {
+                if let Some(m) = db.messages(route, 0, self.before, view::PAGE)?.first() {
+                    self.before = m.id;
+                }
+            }
+            "newest" => self.before = i64::MAX,
+            "resume" if task.paused => db.pause(&task, false)?,
+            _ if !task.active() => return Err(Fault::Stale),
+            "pause" => {
+                db.pause(&task, true)?;
+                self.notice = lang
+                    .t(
+                        "已停止交接。运行中的 Agent 请在其会话中停止。",
+                        "Handoffs stopped. Stop any running agent in its own conversation.",
+                    )
+                    .into();
+            }
+            "auto" if self.relays && self.overview => {
+                if self.pending.keys().any(|k| k.task == task.id) {
+                    return Err(Fault::Busy);
+                }
+                let snapshot = editor.relay_snapshot(None)?;
+                self.relay = Some(Relay::prepare(db, &task, snapshot, lang)?);
+            }
+            "capture" => {
+                let file = editor.current()?;
+                self.notice = if db.capture(&task, &file)? {
+                    lang.t(
+                        "已记录。请在讨论区选择审查成员。",
+                        "Captured. Choose Reviewer in Discussion.",
+                    )
+                } else {
+                    lang.t("文件与记录一致。", "The file matches the recorded version.")
+                }
+                .into();
+            }
+            "check" if task.reviewed => self.confirm = Some((task.id, task.epoch)),
+            "accept" if confirmation == Some((task.id, task.epoch)) => {
+                db.accept(&task, &editor.current()?)?
+            }
+            "dismiss" => (),
+            "withdraw" => {
+                self.pending.remove(&route);
+            }
+            "quote" => {
+                self.composers.entry(route).or_default().quote = clean(&editor.selected(lang)?.1)
+            }
+            "remove" => self.composers.entry(route).or_default().quote.clear(),
+            "post" => self.post(db, &task)?,
+            "prepare" | "replay" if self.supported => {
+                self.prepare(db, &task, lang, action == "replay")?
+            }
+            _ => {
+                if let Some(id) = number(action, "quote-") {
+                    let msg = db.message(route, id)?;
+                    let quote = format!(
+                        "↳ #{} · {}\n{}",
+                        id,
+                        lang.speaker(&msg.author),
+                        short(&msg.text, 4096)
+                    );
+                    self.composers.entry(route).or_default().quote = quote;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(&mut self, db: &Store, task: &Task, lang: Lang, replay: bool) -> Result<()> {
+        if self.pending.contains_key(&self.route) {
+            return Err(Fault::Busy);
+        }
+        let request = db.atomic(|| {
+            if let Some(c) = self
+                .composer()
+                .filter(|c| !c.body.trim().is_empty() || !c.quote.is_empty())
+            {
+                db.post(task, self.route, &format!("{}\n{}", c.quote, c.body))?;
+            }
+            prepare(db, task, self.route, lang, replay)
+        })?;
+        self.composers.remove(&self.route);
+        self.before = i64::MAX;
+        self.pending.insert(self.route, request);
+        Ok(())
+    }
+
+    fn post(&mut self, db: &Store, task: &Task) -> Result<()> {
+        let composer = self.composers.entry(self.route).or_default();
+        let body = format!("{}\n{}", composer.quote, composer.body);
+        db.post(task, self.route, &body)?;
+        *composer = Composer::default();
+        self.before = i64::MAX;
+        Ok(())
+    }
+
+    fn receive(&mut self, db: &mut Store, node: &str, value: &str, lang: Lang) -> Result<()> {
+        let Some(ticket) = self
+            .pending
+            .values()
+            .find(|p| p.ticket.node == node)
+            .map(|p| p.ticket.clone())
+        else {
+            // Withdrawn, closed, or already delivered. A late result cannot re-open anything.
+            return Ok(());
+        };
+        match db.receive(&ticket, value) {
+            Ok(()) => {
+                if ticket.route == self.route {
+                    self.before = i64::MAX;
+                }
+                self.notice = format!(
+                    "T{} · {} · {}",
+                    ticket.route.task,
+                    lang.name(ticket.route.who),
+                    if ticket.route.private {
+                        lang.t("私聊已回复", "Private reply received")
+                    } else {
+                        lang.t("讨论已回复", "Discussion reply received")
+                    }
+                );
+            }
+            Err(Fault::Stale) => {
+                self.notice = lang
+                    .t(
+                        "原交接已过期，回复未写入。",
+                        "The original handoff expired. Reply discarded.",
+                    )
+                    .into()
+            }
+            Err(err) => return Err(err),
+        }
+        self.pending.remove(&ticket.route);
+        Ok(())
+    }
+}
+
+fn number(node: &str, prefix: &str) -> Option<i64> {
+    node.strip_prefix(prefix)?
+        .parse::<i64>()
+        .ok()
+        .filter(|&n| n > 0 && n < i64::MAX)
+}

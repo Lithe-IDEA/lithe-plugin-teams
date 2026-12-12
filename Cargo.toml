@@ -1,0 +1,15 @@
+[package]
+name = "lithe-plugin-teams"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+publish = false
+
+[dependencies]
+lithe-plugin-sdk = { path = ".artifacts/sdk/plugin-sdk", version = "=0.4.0" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde_json = "1"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
