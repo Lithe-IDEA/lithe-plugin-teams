@@ -582,8 +582,10 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 				t.Fatal("agent started before choice")
 			}
 			h.sendNamed(local("Open draft", "打开草稿"))
-			h.await("editable composer", func() bool { return a.currentConversation() != nil })
-			c := a.currentConversation()
+			// An editor handoff must not depend on the conversation selected in the sidebar.
+			selected := func() *agentConversation { return a.selectedAgentTab(p.docs.group) }
+			h.await("editable composer", func() bool { return selected() != nil })
+			c := selected()
 			if !strings.Contains(c.prompt, "src/search.ts") || !strings.Contains(c.prompt, goal) || strings.Contains(c.prompt, "await find") || fake.count("agents.prompt") != 0 {
 				t.Fatalf("incorrect draft or automatic submission: %q", c.prompt)
 			}
@@ -701,8 +703,8 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 			fake.answers["agents.prompt"] = "{\"turn\":9}"
 			fake.mu.Unlock()
 			h.sendNamed(local("Open draft", "打开草稿"))
-			h.await("second role on the same provider", func() bool { return a.currentConversation() != nil && a.currentConversation() != c })
-			reviewer := a.currentConversation()
+			h.await("second role on the same provider", func() bool { return selected() != nil && selected() != c })
+			reviewer := selected()
 			if reviewer.handoff.thread == c.handoff.thread || !strings.Contains(reviewer.prompt, "v1") ||
 				!strings.Contains(reviewer.prompt, "q === query") || !strings.Contains(reviewer.prompt, "baseline") || strings.Contains(reviewer.prompt, secret) {
 				t.Fatalf("independent review: %q", reviewer.prompt)
@@ -717,10 +719,12 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 			h.sendNamed(local("Share this reply", "仅分享此回复"))
 			wait(local("Feedback received", "已收到审查意见"))
 			shot("reviewed")
+			// Handing back to the builder must reveal the draft even if that tab was browsing history.
+			c.historyOpen, c.historyPanel = true, &agentHistory{}
 			assign(false)
 			h.sendNamed(local("Open draft", "打开草稿"))
 			h.await("review returned to original builder", func() bool {
-				return a.selectedAgentTab(p.docs.group) == c && a.currentConversation() == c && strings.Contains(c.prompt, feedback)
+				return selected() == c && !c.historyOpen && strings.Contains(c.prompt, feedback)
 			})
 			if fake.count("agents.start") != 2 || fake.count("agents.prompt") != 2 || strings.Contains(c.prompt, secret) {
 				t.Fatal("leaked private text or created duplicate session")
@@ -744,7 +748,7 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 			assign(true)
 			h.sendNamed(local("Open draft", "打开草稿"))
 			h.await("new revision in reviewer tab", func() bool {
-				return a.selectedAgentTab(p.docs.group) == reviewer && a.currentConversation() == reviewer && strings.Contains(reviewer.prompt, "requestId")
+				return selected() == reviewer && !reviewer.historyOpen && strings.Contains(reviewer.prompt, "requestId")
 			})
 			fake.mu.Lock()
 			fake.answers["agents.prompt"] = "{\"turn\":10}"

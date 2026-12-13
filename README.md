@@ -67,7 +67,7 @@ scripts/verify/profile.sh
 
 | 依赖 | 本地验证依据 |
 | --- | --- |
-| 桌面端 | [桌面 #3012](https://github.com/1lck/Lithe-IDEA/pull/3012) 的 `5fa6105a66d7e7c8a363b2f8b4c6425e9d04653e` |
+| 桌面端 | [桌面 #3012](https://github.com/1lck/Lithe-IDEA/pull/3012) 的 `6d72c8ca785baf1cd95897aa2dc5cafcce9d098e` |
 | Core、契约和 SDK | [Core #329](https://github.com/Lithe-IDEA/Lithe-core-rust/pull/329) 的 `37411af0bc30a32424fdd3e4886256cc5b232a23`。Rust SDK `0.4.0` 的源码指纹在 `scripts/build/prepare-sdk.sh` |
 | 接口 | `pluginAPIVersion: 0`，`backend: 0`、`ui: 0`，沿用工作区、文档、选区、Diff 和原生视图服务 |
 
