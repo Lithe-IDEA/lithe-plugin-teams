@@ -35,7 +35,14 @@ func (k *teamsSessionFacts) DrainCoreEvents(_ context.Context) (core.CoreEvents,
 
 func TestTeamsLogWindow(t *testing.T) {
 	out := os.Getenv("LITHE_VISUAL_OUTPUT_DIR")
-	data, err := os.ReadFile(filepath.Join(out, "plugin-events.json"))
+	readTeamsLog(t, out, "plugin-events.json", "plugin-logs.png", 2, 2)
+	readTeamsLog(t, out, "file-check-events.json", "file-check-logs.png", 0, 5)
+	readTeamsLog(t, out, "discussion-events.json", "discussion-logs.png", 0, 5)
+}
+
+func readTeamsLog(t *testing.T, out, events, image string, expectedErrors, expectedWarnings int) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(out, events))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +81,7 @@ func TestTeamsLogWindow(t *testing.T) {
 		levels[record.Level]++
 	}
 	t.Logf("plugin channel %s, levels: %v", channel, levels)
-	if levels[core.LevelInfo] < 1 || levels[core.LevelError] != 2 || levels[core.LevelWarn] != 2 {
+	if levels[core.LevelInfo] < 1 || levels[core.LevelError] != expectedErrors || levels[core.LevelWarn] != expectedWarnings {
 		t.Fatalf("unexpected outcome counts %v", levels)
 	}
 	fixture := newExportFixture(t)
@@ -90,7 +97,7 @@ func TestTeamsLogWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(session.Close)
-	if err := session.Screenshot(filepath.Join(out, "plugin-logs.png")); err != nil {
+	if err := session.Screenshot(filepath.Join(out, image)); err != nil {
 		t.Fatal(err)
 	}
 }

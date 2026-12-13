@@ -1,6 +1,6 @@
-use crate::editor::Editor;
-use crate::handoff::{prepare, Pending};
-use crate::lang::{clean, short, Fault, Lang, Result};
+use crate::editor::{Editor, FileCheck, FileIssue};
+use crate::handoff::{prepare, Pending, Scope};
+use crate::lang::{clean, Fault, Lang, Result};
 use crate::relay::{Outcome, Relay};
 use crate::store::{File, Member, Role, Route, Store, Task};
 use crate::view;
@@ -125,7 +125,32 @@ impl Teams {
                 _ if panel.relay.is_some() => (),
                 Kind::AgentReply if panel.supported => panel.receive(&mut db, node, value, lang)?,
                 Kind::Change => panel.change(node, value)?,
-                Kind::Click => panel.click(&db, &editor, node, lang)?,
+                Kind::Click => {
+                    let checking =
+                        node == panel.action("auto") || node == panel.action("captureAuto");
+                    let previous = panel.file_issue.as_ref().map(FileIssue::code);
+                    panel.click(&db, &editor, node, lang)?;
+                    if node == panel.action("post")
+                        && panel.composer().is_some_and(Composer::needs_input)
+                    {
+                        ctx.suppress_success_diagnostics();
+                        ctx.diagnostics()
+                            .degraded("function-call", "teams.emptyMessage", None)
+                            .map_err(|_| Fault::Workspace)?;
+                    } else if checking {
+                        if let Some(issue) = &panel.file_issue {
+                            ctx.suppress_success_diagnostics();
+                            ctx.diagnostics()
+                                .degraded("function-call", issue.code(), None)
+                                .map_err(|_| Fault::Workspace)?;
+                        } else if let Some(code) = previous.filter(|_| panel.relay.is_some()) {
+                            ctx.suppress_success_diagnostics();
+                            ctx.diagnostics()
+                                .recovered("function-call", code, None)
+                                .map_err(|_| Fault::Workspace)?;
+                        }
+                    }
+                }
                 Kind::Refresh => (),
                 _ => return Ok(ViewResult::Unchanged),
             }
@@ -147,6 +172,17 @@ impl Teams {
 pub struct Composer {
     pub body: String,
     pub quote: String,
+    empty_submit: bool,
+}
+
+impl Composer {
+    pub fn has_content(&self) -> bool {
+        !self.body.trim().is_empty() || !self.quote.trim().is_empty()
+    }
+
+    pub fn needs_input(&self) -> bool {
+        self.empty_submit && !self.has_content()
+    }
 }
 
 #[derive(Default)]
@@ -156,7 +192,9 @@ pub struct Panel {
     pub relays: bool,
     pub picker: bool,
     pub manual: bool,
+    pub scope: Scope,
     pub relay: Option<Relay>,
+    pub file_issue: Option<FileIssue>,
     pub landing: bool,
     pub goal: String,
     pub criteria: String,
@@ -196,6 +234,12 @@ impl Panel {
             )));
         }
         let task = db.task(self.route.task)?;
+        if self
+            .displayed
+            .is_some_and(|stamp| stamp != (task.id, task.epoch))
+        {
+            self.file_issue = None;
+        }
         self.displayed = Some((task.id, task.epoch));
         // An expired assignment must not leave its old recipient selected for
         // the next revision. Room input is shared across public assignments.
@@ -231,6 +275,55 @@ impl Panel {
         Ok(())
     }
 
+    /// Record only a saved version the user has explicitly chosen. Another
+    /// save or reopening the file invalidates that choice. Building the
+    /// proposal and capturing the version either both succeed or both roll back.
+    fn check_collaboration(
+        &mut self,
+        db: &Store,
+        task: &Task,
+        check: FileCheck,
+        capture: bool,
+        lang: Lang,
+    ) -> Result<()> {
+        let snapshot = match check {
+            FileCheck::Blocked(issue) => {
+                self.file_issue = Some(issue);
+                return Ok(());
+            }
+            FileCheck::Ready(snapshot) => snapshot,
+        };
+        let linked = task.file.as_ref().ok_or(Fault::Missing)?;
+        if snapshot.file.path != linked.path {
+            self.file_issue = Some(FileIssue::OtherFile);
+            return Ok(());
+        }
+        let proposal = if snapshot.file == *linked {
+            Relay::prepare(db, task, snapshot, lang)?
+        } else {
+            let confirmed = capture
+                && matches!(
+                    &self.file_issue,
+                    Some(FileIssue::NewRevision { id, version })
+                        if *id == snapshot.id && *version == snapshot.version
+                );
+            if !confirmed {
+                self.file_issue = Some(FileIssue::NewRevision {
+                    id: snapshot.id,
+                    version: snapshot.version,
+                });
+                return Ok(());
+            }
+            db.atomic(|| {
+                db.capture(task, &snapshot.file)?;
+                Relay::prepare(db, &db.task(task.id)?, snapshot, lang)
+            })?
+        };
+        self.file_issue = None;
+        self.relay = Some(proposal);
+        Ok(())
+    }
+
     fn relay_event(
         &mut self,
         db: &Store,
@@ -253,7 +346,7 @@ impl Panel {
             return Ok(());
         }
         let result = editor
-            .relay_snapshot(Some(&run.proposal.document_id))
+            .relay_snapshot(&run.proposal.document_id)
             .and_then(|doc| {
                 if kind == Kind::AgentRelayStart {
                     run.start(db, doc)?;
@@ -317,6 +410,7 @@ impl Panel {
             ..Default::default()
         };
         self.manual = false;
+        self.scope = Scope::Messages;
         self.detail = None;
         self.before = i64::MAX;
     }
@@ -350,6 +444,7 @@ impl Panel {
                 member: Some(member),
             };
             self.manual = !private;
+            self.scope = Scope::Messages;
         }
         self.overview = false;
         self.before = i64::MAX;
@@ -364,6 +459,7 @@ impl Panel {
         }
         // A changed assignment invalidates an old proposal, never its input.
         self.pending.clear();
+        self.scope = Scope::Messages;
         if let Some(m) = self.route.member {
             if m == keys[0] {
                 self.route.who = Role::Build;
@@ -385,7 +481,7 @@ impl Panel {
                 format!("{action}.t{}", self.route.task)
             }
             "body" => format!("body.{}", self.composer_route(self.route).thread()),
-            _ if action.starts_with("quote-") || action.starts_with("full-") => {
+            _ if action.starts_with("full-") => {
                 format!("{action}.t{}", self.route.task)
             }
             _ => format!("{action}.{}", self.route.thread()),
@@ -399,6 +495,7 @@ impl Panel {
     }
 
     fn select(&mut self, id: i64) {
+        self.file_issue = None;
         self.landing = false;
         self.detail = None;
         self.route = Route {
@@ -407,6 +504,7 @@ impl Panel {
         };
         self.overview = false;
         self.manual = false;
+        self.scope = Scope::Messages;
         self.confirm = None;
         self.before = i64::MAX;
         self.task_before = i64::MAX;
@@ -426,16 +524,28 @@ impl Panel {
                 _ => (),
             }
         } else if node == self.action("body") && !self.pending.contains_key(&self.route) {
-            self.composers
+            let composer = self
+                .composers
                 .entry(self.composer_route(self.route))
-                .or_default()
-                .body = clean(value);
+                .or_default();
+            composer.body = clean(value);
+            composer.empty_submit = false;
         } else if self.picker && node == self.action("pair") {
             self.pair_changed(value)?;
         } else if self.picker && node == self.action("audience") {
             self.target(value, true)?;
         } else if self.picker && self.manual && node == self.action("assignee") {
             self.target(value, false)?;
+        } else if self.manual
+            && !self.route.private
+            && node == self.action("scope")
+            && !self.pending.contains_key(&self.route)
+        {
+            self.scope = match value {
+                "task" => Scope::Task,
+                "messages" => Scope::Messages,
+                _ => return Err(Fault::Invalid),
+            };
         } else if !self.picker && node == self.action("tab") {
             match value {
                 "task" => self.overview = true,
@@ -461,14 +571,7 @@ impl Panel {
         let id = db.atomic(|| {
             let id = db.create(&self.goal, &self.criteria, self.baseline.as_ref())?;
             if let Some(quote) = &self.selection {
-                db.post(
-                    &db.task(id)?,
-                    Route {
-                        task: id,
-                        ..Route::default()
-                    },
-                    quote,
-                )?;
+                db.save_selection(id, quote)?;
             }
             Ok(id)
         })?;
@@ -494,7 +597,7 @@ impl Panel {
                 self.selection = None;
             }
             "selected" => {
-                let (file, quote) = editor.selected(lang)?;
+                let (file, quote) = editor.selected(lang.t("选区", "Selection"))?;
                 self.baseline = Some(file);
                 self.selection = Some(clean(&quote));
             }
@@ -537,11 +640,14 @@ impl Panel {
             .strip_suffix(&format!(".{}", route.thread()))
             .or_else(|| {
                 node.strip_suffix(&format!(".t{}", route.task))
-                    .filter(|s| s.starts_with("quote-") || s.starts_with("full-"))
+                    .filter(|s| s.starts_with("full-"))
             })
         else {
             return Ok(());
         };
+        if !matches!(action, "auto" | "captureAuto") {
+            self.file_issue = None;
+        }
         let confirmation = self.confirm.take();
         if let Some(id) = number(action, "full-") {
             db.message(route, id)?;
@@ -590,7 +696,7 @@ impl Panel {
             }
             "diff" => editor.diff(&task)?,
             "older" => {
-                if let Some(m) = db.messages(route, 0, self.before, view::PAGE)?.first() {
+                if let Some(m) = db.chat(&task, route, self.before, view::PAGE)?.first() {
                     self.before = m.id;
                 }
             }
@@ -606,14 +712,19 @@ impl Panel {
                     )
                     .into();
             }
-            "auto" if self.relays && !task.ready() && task.file.is_some() => {
+            "auto" | "captureAuto"
+                if self.relays && self.supported && !task.ready() && task.file.is_some() =>
+            {
                 if self.pending.keys().any(|k| k.task == task.id) {
                     return Err(Fault::Busy);
                 }
-                let snapshot = editor.relay_snapshot(None)?;
-                self.relay = Some(Relay::prepare(db, &task, snapshot, lang)?);
+                let check = editor.check_file(task.file.as_ref().ok_or(Fault::Missing)?)?;
+                self.check_collaboration(db, &task, check, action == "captureAuto", lang)?;
             }
-            "manual" if self.picker && !route.private => self.manual = true,
+            "manual" if self.picker && !route.private => {
+                self.manual = true;
+                self.scope = Scope::Messages;
+            }
             "cancelManual" if !route.private => self.room(),
             "capture" => {
                 let file = editor.current()?;
@@ -639,10 +750,13 @@ impl Panel {
                 }
             }
             "quote" => {
-                self.composers
+                let quote = editor.selected(lang.t("代码摘录", "Code excerpt"))?.1;
+                let composer = self
+                    .composers
                     .entry(self.composer_route(route))
-                    .or_default()
-                    .quote = clean(&editor.selected(lang)?.1)
+                    .or_default();
+                composer.quote = clean(&quote);
+                composer.empty_submit = false;
             }
             "remove" => self
                 .composers
@@ -654,21 +768,7 @@ impl Panel {
             "prepare" | "replay" if self.supported => {
                 self.prepare(db, &task, lang, action == "replay")?
             }
-            _ => {
-                if let Some(id) = number(action, "quote-") {
-                    let msg = db.message(route, id)?;
-                    let quote = format!(
-                        "↳ #{} · {}\n{}",
-                        id,
-                        lang.speaker(&msg.author),
-                        short(&msg.text, 4096)
-                    );
-                    self.composers
-                        .entry(self.composer_route(route))
-                        .or_default()
-                        .quote = quote;
-                }
-            }
+            _ => (),
         }
         Ok(())
     }
@@ -681,12 +781,17 @@ impl Panel {
             return Err(Fault::Busy);
         }
         let request = db.atomic(|| {
-            let mut pending = prepare(db, task, self.route, lang, replay)?;
-            if let Some(c) = self
-                .composer()
-                .filter(|c| !c.body.trim().is_empty() || !c.quote.is_empty())
-            {
+            let scope = if self.picker && !self.route.private {
+                self.scope
+            } else {
+                Scope::Task
+            };
+            let mut pending = prepare(db, task, self.route, lang, scope, replay)?;
+            if let Some(c) = self.composer().filter(|c| c.has_content()) {
                 pending.stage(db, format!("{}\n{}", c.quote, c.body), lang)?;
+            }
+            if pending.draft.text.is_empty() {
+                return Err(Fault::Invalid);
             }
             Ok(pending)
         })?;
@@ -700,6 +805,12 @@ impl Panel {
             .composers
             .entry(self.composer_route(self.route))
             .or_default();
+        // A second click can arrive after the preceding post cleared the field.
+        // Keep the draft and history local to this channel, without writing a row.
+        if !composer.has_content() {
+            composer.empty_submit = true;
+            return Ok(());
+        }
         let body = format!("{}\n{}", composer.quote, composer.body);
         db.post(task, self.route, &body)?;
         *composer = Composer::default();

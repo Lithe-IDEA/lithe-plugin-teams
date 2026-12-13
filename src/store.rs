@@ -183,7 +183,7 @@ pub struct Cursor {
 
 impl Message {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
-        // Keep the member key inside the store. Display, quotes and automatic
+        // Keep the member key inside the store. Display and automatic
         // handoffs see the same role as older, role-only records.
         let mut author: String = row.get(1)?;
         if let Some(end) = author.find('.') {
@@ -358,8 +358,72 @@ impl Store {
             params![route.channel(), clean(body), route.task, task.epoch])
     }
 
+    /// Kept next to the task for local inspection, never in a deliverable channel.
+    pub fn save_selection(&self, task: i64, quote: &str) -> Result<()> {
+        self.update("INSERT INTO messages(task,channel,author,body,revision)
+            SELECT id,'initial','user',?1,0 FROM tasks WHERE id=?2 AND path IS NOT NULL AND revision=0",
+            params![quote, task])
+    }
+
+    pub fn initial_selection(&self, task: &Task) -> Result<Option<i64>> {
+        if let Some(id) = self
+            .0
+            .query_row(
+                "SELECT id FROM messages WHERE task=? AND channel='initial' LIMIT 1",
+                [task.id],
+                |row| row.get(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(id));
+        }
+        self.legacy_selection(task)
+    }
+
+    pub fn chat(&self, task: &Task, route: Route, before: i64, limit: u32) -> Result<Vec<Message>> {
+        let start = self.chat_start(task, route)?;
+        self.messages(route, start, before, limit)
+    }
+
+    /// Older databases put the selection first in the room. Exclude it
+    /// before paging, replay, unread limits and relay consent. Keep the
+    /// original IDs so previously acknowledged messages stay acknowledged.
+    pub fn chat_start(&self, task: &Task, route: Route) -> Result<i64> {
+        if route.task != task.id {
+            return Err(Fault::Stale);
+        }
+        if route.private {
+            return Ok(0);
+        }
+        Ok(self.legacy_selection(task)?.unwrap_or(0))
+    }
+
+    fn legacy_selection(&self, task: &Task) -> Result<Option<i64>> {
+        let (Some(file), Some(base)) = (&task.file, &task.base) else {
+            return Ok(None);
+        };
+        // Check the first row, not the first row that looks like code. A later
+        // selection is a deliberate message and must remain in the thread.
+        let first = self
+            .0
+            .query_row(
+                "SELECT id,author,body,revision FROM messages
+             WHERE task=? AND channel='room' ORDER BY id LIMIT 1",
+                [task.id],
+                Message::read,
+            )
+            .optional()?;
+        Ok(first
+            .filter(|m| {
+                m.author == "user"
+                    && m.revision == 0
+                    && crate::editor::is_initial_selection(&m.text, &file.path, base)
+            })
+            .map(|m| m.id))
+    }
+
     /// A bounded, keyset-paginated window in chronological order. No lookup by
-    /// unscoped message ID is exposed, including the quote and history actions.
+    /// unscoped message ID is exposed, including the full-text action.
     pub fn messages(
         &self,
         route: Route,
@@ -384,8 +448,15 @@ impl Store {
         if !(1..i64::MAX).contains(&id) {
             return Err(Fault::Stale);
         }
-        self.messages(route, id - 1, id + 1, 1)?
-            .pop()
+        // The task details button is the only way to open the local excerpt.
+        self.0
+            .query_row(
+                "SELECT id,author,body,revision FROM messages WHERE task=?1 AND id=?2
+               AND (channel=?3 OR (?3='room' AND channel='initial'))",
+                params![route.task, id, route.channel()],
+                Message::read,
+            )
+            .optional()?
             .ok_or(Fault::Stale)
     }
 
@@ -405,6 +476,19 @@ impl Store {
             )
             .optional()?
             .unwrap_or_default())
+    }
+
+    /// Never apply a partial offset from a legacy selection to a user's next message.
+    pub fn discussion_cursor(&self, task: &Task, route: Route) -> Result<Cursor> {
+        let cursor = self.cursor(route)?;
+        let start = self.chat_start(task, route)?;
+        if cursor.through < start {
+            return Ok(Cursor {
+                through: start,
+                consumed: 0,
+            });
+        }
+        Ok(cursor)
     }
 
     pub fn unread(&self, route: Route, cursor: Cursor, limit: u32) -> Result<Vec<Message>> {

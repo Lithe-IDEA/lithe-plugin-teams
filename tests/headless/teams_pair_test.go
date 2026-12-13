@@ -12,6 +12,7 @@ import (
 	"github.com/1lck/Lithe-IDEA/desktop/internal/agents"
 	"github.com/1lck/Lithe-IDEA/desktop/internal/core"
 	"github.com/1lck/Lithe-IDEA/desktop/internal/i18n"
+	"github.com/vivaui/viva/gfx"
 )
 
 // This runs after a manual exchange in the same panel. Only the model event
@@ -19,7 +20,7 @@ import (
 // state store and routing are real. No network or account is needed in CI.
 func exerciseTeamsPair(t *testing.T, h *harness, fake *agentCore, local func(string, string) string, wait func(string), click func(string, string), fill func(string, string), shot func(string)) {
 	t.Helper()
-	a := h.app
+	a, p := h.app, h.app.project
 	source := "export const revision = 0\n"
 	d := openAgentContextFile(t, h, "src/pair.js", source)
 	h.redraw()
@@ -39,27 +40,92 @@ func exerciseTeamsPair(t *testing.T, h *harness, fake *agentCore, local func(str
 	wait(local("Start collaboration", "开始自动协作"))
 	wait("Cedar")
 	shot("pair")
+	if _, ok := h.findPageHit(local("Private chat with Maple", "私聊 Maple")); ok {
+		t.Fatal("the home page still uses the private draft picker")
+	}
+	// Open native tabs directly, even when another tab already has an
+	// unsent prompt. Keep the conversations open across the paired run.
+	beforeTabs, beforePrompts := fake.count("agents.start"), fake.count("agents.prompt")
+	openTab := func(agent agents.CatalogAgent, session string) *agentConversation {
+		t.Helper()
+		fake.mu.Lock()
+		fake.answers["agents.start"] = `{"session":"` + session + `"}`
+		fake.mu.Unlock()
+		count := len(a.agentsView.conversations)
+		click("New "+agent.DisplayName+" chat", "新建 "+agent.DisplayName+" 对话")
+		h.await("new independent tab", func() bool {
+			return len(a.agentsView.conversations) == count+1 && a.selectedAgentTab(p.docs.group) != nil
+		})
+		tab := a.selectedAgentTab(p.docs.group)
+		if tab.agent.Key() != agent.Key() || tab.transcript.Session != session || tab.handoff != nil || tab.prompt != "" || tab.resumed || len(tab.references) != 0 || len(a.prompts.queue) != 0 {
+			t.Fatal("a new editor chat must have the selected provider and no task draft")
+		}
+		tab.transcript.CanPrompt = true
+		h.redraw()
+		return tab
+	}
+	maple := openTab(first, "maple-chat")
+	shot("new-tab")
+	maple.prompt = "unsent original"
+	cedar := openTab(second, "cedar-chat")
+	shot("second-tab")
+	if cedar.tab == maple.tab || maple.tab == 0 || maple.prompt != "unsent original" || fake.count("agents.start") != beforeTabs+2 || fake.count("agents.prompt") != beforePrompts {
+		t.Fatal("an independent chat was reused or sent without user input")
+	}
+	a.selectDocument(p, d.id)
+	h.redraw()
+	click("Details", "任务详情")
+	wait(local("Private chat with task context", "带任务背景的私聊"))
 	click("Private chat with Maple", "私聊 Maple")
 	// Do not press Return before switching away. Actual users can change
 	// channels while still editing and the input must keep its destination.
-	h.sendNamed(local("Message", "消息"))
+	checkInput := func(want string) {
+		t.Helper()
+		h.settleChain()
+		s := h.driver.Snapshot()
+		if s.Editor == nil || s.Focused != h.pageHit(local("Private", "私信")).ID || s.Editor.Value != want || len(a.prompts.queue) != 0 {
+			t.Fatal("the selected member did not receive an independent editable draft")
+		}
+	}
+	checkInput("")
 	if err := h.driver.Type("private note"); err != nil {
 		t.Fatal(err)
 	}
 	click("Private chat with Cedar", "私聊 Cedar")
+	checkInput("")
 	if h.shows("private note") {
 		t.Fatal("an unsubmitted note crossed channels")
 	}
 	click("Private chat with Maple", "私聊 Maple")
+	checkInput("private note")
 	wait("private note")
 	shot("direct")
+	// A restored editor can still be holding an unsent local value. Preview
+	// without editing it again and verify the actual handoff, not just pixels.
+	if err := h.driver.Key(gfx.KeyEnter, 0); err != nil {
+		t.Fatal(err)
+	}
+	h.await("restored draft preview", func() bool {
+		_, ok := h.findPageHit(local("Open draft", "打开草稿"))
+		return ok && len(a.prompts.queue) > 0
+	})
+	if len(a.prompts.queue) != 1 || len(a.prompts.queue[0].destinations) != 1 ||
+		!strings.HasPrefix(a.prompts.queue[0].destinations[0], "Maple") ||
+		strings.Count(a.prompts.queue[0].text, "private note") != 1 {
+		t.Fatal("restored private text or recipient missing from preview")
+	}
+	h.sendNamed(local("Cancel", "取消"))
+	click("Back to editing", "返回编辑")
+	wait("private note")
 	click("Swap agents", "交换两位 Agent 的职责")
 	wait("private note")
 	click("Private chat with Cedar", "私聊 Cedar")
+	checkInput("")
 	if h.shows("private note") {
 		t.Fatal("swapping reassigned a private draft")
 	}
 	click("Private chat with Maple", "私聊 Maple")
+	checkInput("private note")
 	wait("private note")
 	shot("swapped")
 	starts, prompts := fake.count("agents.start"), fake.count("agents.prompt")
@@ -71,6 +137,16 @@ func exerciseTeamsPair(t *testing.T, h *harness, fake *agentCore, local func(str
 		fake.answers["agents.prompt"] = "{\"turn\":" + turn + "}"
 	}
 	configure("pair-first", "1")
+	click("Team chat", "团队讨论")
+	wait(local("Start collaboration", "开始自动协作"))
+	h.settleChain()
+	if h.shows("private note") || h.shows("unsent original") {
+		t.Fatal("independent or private text entered the shared channel")
+	}
+	h.sendNamed(local("Message", "消息"))
+	if s := h.driver.Snapshot(); s.Editor == nil || s.Editor.Value != "" {
+		t.Fatal("the shared input is missing or contains private text")
+	}
 	click("Start collaboration", "开始自动协作")
 	label := i18n.Shared(a.language(), "desktop.agents.relay.start")
 	wait(label)
@@ -179,6 +255,9 @@ func exerciseTeamsPair(t *testing.T, h *harness, fake *agentCore, local func(str
 	h.settleChain()
 	h.chromeAction(core.SetChromeOpen(teamsChrome, true))
 	wait(local("Awaiting acceptance", "待你验收"))
+	if maple.prompt != "unsent original" || maple.tab == 0 || cedar.tab == 0 {
+		t.Fatal("closing the sidebar or ending the run changed a standalone tab")
+	}
 	if !h.shows("PASS v2") || a.agentsView.activeRelay != nil || fake.count("agents.start") != starts+2 {
 		t.Fatal("reopening must restore evidence, not authority")
 	}

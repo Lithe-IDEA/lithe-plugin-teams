@@ -199,3 +199,52 @@ fn three_reviews_exhaust_the_grant() {
     assert!(!db.task(1).unwrap().running());
     assert!(!db.task(1).unwrap().reviewed);
 }
+
+#[test]
+fn first_selection_is_excluded_before_limits_but_still_protects_the_lease() {
+    for count in [0, 19, 20] {
+        let db = Store::memory();
+        let doc = snapshot("original", 0);
+        let id = db.create("Fix", "Check", Some(&doc.file)).unwrap();
+        let task = db.task(id).unwrap();
+        let room = Route {
+            task: id,
+            ..Default::default()
+        };
+        db.post(&task, room, "选区 · src/search.mjs:1–1\noriginal")
+            .unwrap();
+        for i in 0..count {
+            db.post(&task, room, &format!("user-request-{i}")).unwrap();
+        }
+        let mut run = Relay::prepare(&db, &task, doc.clone(), Lang::default()).unwrap();
+        assert!(!run.proposal.text.contains("选区 ·"));
+        assert_eq!(run.proposal.text.matches("original").count(), 1);
+        assert_eq!(run.proposal.text.matches("user-request-").count(), count);
+        run.start(&db, doc.clone()).unwrap();
+        if count < 20 {
+            run.reply(&db, snapshot("updated", 1), "done", Lang::default())
+                .unwrap();
+            assert!(!run.proposal.text.contains("选区 ·"));
+            assert!(run.proposal.text.contains("updated"));
+        }
+    }
+}
+
+#[test]
+fn collaboration_keeps_an_explicit_code_excerpt_and_omits_the_local_marker() {
+    let db = Store::memory();
+    let doc = snapshot("original", 0);
+    let id = db.create("Fix", "Check", Some(&doc.file)).unwrap();
+    let task = db.task(id).unwrap();
+    let room = Route {
+        task: id,
+        ..Default::default()
+    };
+    db.post(&task, room, "Selection · src/search.mjs:1–1\noriginal")
+        .unwrap();
+    db.post(&task, room, "Code excerpt · src/search.mjs:1–1\noriginal")
+        .unwrap();
+    let run = Relay::prepare(&db, &task, doc, Lang::default()).unwrap();
+    assert!(!run.proposal.text.contains("Selection ·"));
+    assert_eq!(run.proposal.text.matches("Code excerpt ·").count(), 1);
+}

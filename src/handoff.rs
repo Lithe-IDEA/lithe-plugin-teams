@@ -7,8 +7,16 @@ use std::fmt::Write;
 const MAX_DRAFT: usize = 32768;
 const HISTORY_LIMIT: u32 = 20;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scope {
+    #[default]
+    Messages,
+    Task,
+}
+
 #[derive(Debug)]
 pub struct Pending {
+    pub scope: Scope,
     pub ticket: Ticket,
     pub draft: AgentDraft,
     pub count: usize,
@@ -24,12 +32,20 @@ impl Pending {
         if self.more || input.chars().count() > 8192 {
             return Err(Fault::TooLarge);
         }
-        let label = if self.ticket.route.private {
-            lang.t("本次私信", "Private message")
+        if self.scope == Scope::Messages && self.count == 0 {
+            self.draft.text.clone_from(&input);
+        } else if self.ticket.route.private {
+            // Keep the role instruction first, but show the question before
+            // long task details and history can push it below the fold.
+            let label = lang.t("本次私信", "Private message");
+            let context = self.draft.text.find("\n\n").ok_or(Fault::Invalid)?;
+            self.draft
+                .text
+                .insert_str(context, &format!("\n\n{label}\n{input}"));
         } else {
-            lang.t("本次补充", "Additional message")
-        };
-        writeln!(self.draft.text, "\n{label}\n{input}").unwrap();
+            let label = lang.t("本次补充", "Additional message");
+            writeln!(self.draft.text, "\n{label}\n{input}").unwrap();
+        }
         if self.draft.text.chars().count() > MAX_DRAFT {
             return Err(Fault::TooLarge);
         }
@@ -52,13 +68,7 @@ fn heading(message: &Message, lang: Lang) -> String {
     )
 }
 
-pub fn prepare(db: &Store, task: &Task, route: Route, lang: Lang, replay: bool) -> Result<Pending> {
-    if !task.active() || task.id != route.task {
-        return Err(Fault::Stale);
-    }
-    let cursor = db.cursor(route)?;
-    let messages = db.unread(route, cursor, HISTORY_LIMIT + 1)?;
-    let review = route.who == Role::Review && !route.private && task.changed();
+fn task_context(task: &Task, route: Route, lang: Lang, review: bool) -> Result<String> {
     let mut text = format!("Lithe Teams · T{} · v{} · {} · {}\n{}\n\n{}\n{}\n\n{}\n{}\n",
         task.id, task.revision, if route.private {lang.t("私聊","Private")} else {lang.t("讨论","Discussion")},
         lang.name(route.who), match route.who {
@@ -83,6 +93,28 @@ pub fn prepare(db: &Store, task: &Task, route: Route, lang: Lang, replay: bool) 
                 serde_json::json!({"baseline":base,"current":file.text})).unwrap();
         }
     }
+    Ok(text)
+}
+
+pub fn prepare(
+    db: &Store,
+    task: &Task,
+    route: Route,
+    lang: Lang,
+    scope: Scope,
+    replay: bool,
+) -> Result<Pending> {
+    if !task.active() || task.id != route.task {
+        return Err(Fault::Stale);
+    }
+    let cursor = db.discussion_cursor(task, route)?;
+    let messages = db.unread(route, cursor, HISTORY_LIMIT + 1)?;
+    let review =
+        scope == Scope::Task && route.who == Role::Review && !route.private && task.changed();
+    let mut text = match scope {
+        Scope::Messages => String::new(),
+        Scope::Task => task_context(task, route, lang, review)?,
+    };
     let mut remaining = MAX_DRAFT
         .checked_sub(text.chars().count() + 600)
         .filter(|&n| n >= 1024)
@@ -121,7 +153,7 @@ pub fn prepare(db: &Store, task: &Task, route: Route, lang: Lang, replay: bool) 
     // Replay is explicit, bounded and entirely before the acknowledged cursor.
     // It never advances the cursor or displaces new content.
     if replay && cursor.through > 0 {
-        let history = db.messages(route, 0, cursor.through.saturating_add(1), HISTORY_LIMIT)?;
+        let history = db.chat(task, route, cursor.through.saturating_add(1), HISTORY_LIMIT)?;
         let mut past = Vec::new();
         for msg in history.iter().rev() {
             let line = format!("{}{}\n", heading(msg, lang), msg.text);
@@ -145,7 +177,17 @@ pub fn prepare(db: &Store, task: &Task, route: Route, lang: Lang, replay: bool) 
             count += past.len();
         }
     }
-    if !batch.is_empty() {
+    // A single user's message is ready to edit verbatim. Keep authors
+    // and continuation markers when several records are handed off together.
+    if scope == Scope::Messages
+        && count == 1
+        && !more
+        && text.is_empty()
+        && cursor.consumed == 0
+        && messages[0].author == "user"
+    {
+        text.clone_from(&messages[0].text);
+    } else if !batch.is_empty() {
         writeln!(text, "\n{}", lang.t("本次新增消息", "New messages")).unwrap();
         if cursor.consumed > 0 {
             writeln!(
@@ -176,6 +218,7 @@ pub fn prepare(db: &Store, task: &Task, route: Route, lang: Lang, replay: bool) 
         return Err(Fault::TooLarge);
     }
     Ok(Pending {
+        scope,
         ticket: Ticket {
             node: db.next_node()?,
             route,
@@ -186,7 +229,11 @@ pub fn prepare(db: &Store, task: &Task, route: Route, lang: Lang, replay: bool) 
             staged: None,
         },
         draft: AgentDraft {
-            thread: route.thread(),
+            // A message-only handoff must not resume a tab containing a prior task prompt.
+            thread: match scope {
+                Scope::Messages => format!("{}.messages", route.thread()),
+                Scope::Task => route.thread(),
+            },
             recipient: route.target(),
             text,
         },

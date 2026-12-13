@@ -148,16 +148,18 @@ impl Relay {
             who: role,
             member: None,
         };
+        let start = db.chat_start(t, route)?;
         let messages = db.messages(
             route,
-            0,
+            start,
             i64::MAX,
             if self.proposal.step <= 2 { 21 } else { 1 },
         )?;
         if messages.len() > 20 {
             return Err(Fault::TooLarge);
         }
-        self.through = messages.last().map_or(0, |m| m.id);
+        // With just the old local selection, the lease still guards that row.
+        self.through = messages.last().map_or(start, |m| m.id);
         let messages: Vec<_> = messages
             .iter()
             .map(|m| json!({"id":m.id,"from":m.author,"v":m.revision,"text":m.text}))
