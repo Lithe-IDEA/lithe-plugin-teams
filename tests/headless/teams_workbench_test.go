@@ -80,6 +80,10 @@ func TestTeamsCollaborationFiles(t *testing.T) {
 	runTeamsWorkbench(t, "files")
 }
 
+func TestTeamsFreeCollaboration(t *testing.T) {
+	runTeamsWorkbench(t, "workspace")
+}
+
 func TestTeamsDiscussion(t *testing.T) {
 	runTeamsWorkbench(t, "discussion")
 }
@@ -157,9 +161,12 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 			a.reloadPluginLanguages()
 			h.settleChain()
 			src := "async function search(q: string) {\n  if (!q) return show([])\n  const rows = await find(q)\n  show(rows)\n}\n"
-			d := openAgentContextFile(t, h, "src/search.ts", src)
-			if !d.view.SetSelection(0, len(src)-1) {
-				t.Fatal("selection failed")
+			var d *document
+			if scenario != "workspace" {
+				d = openAgentContextFile(t, h, "src/search.ts", src)
+				if !d.view.SetSelection(0, len(src)-1) {
+					t.Fatal("selection failed")
+				}
 			}
 			agent := sampleAgentConversation().agent
 			agent.PluginID, agent.Tool, agent.Modes = teamsID, "fixture", []string{"native"}
@@ -319,10 +326,96 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 			if rows := collect("open"); len(rows) != 1 || rows[0].Level != "INFO" {
 				t.Fatal("expected one successful open in plugin channel")
 			}
+			if scenario == "workspace" {
+				fill(local("Goal", "目标"), local("Sort a list", "列表排序"))
+				click("Create task", "创建任务")
+				wait(local("Start collaboration", "开始自动协作"))
+				wait(local("Free collaboration", "自由协作"))
+				shot("free-start")
+				click("Specific file", "指定文件")
+				wait(local("Link active file", "关联当前文件"))
+				if h.shows(local("Start collaboration", "开始自动协作")) {
+					t.Fatal("a missing file silently granted workspace mode")
+				}
+				click("Free collaboration", "自由协作")
+				wait(local("Start collaboration", "开始自动协作"))
+				note := local("Write quicksort", "写一个快速排序算法")
+				h.sendNamed(local("Message", "消息"))
+				if err := h.driver.Type(note); err != nil {
+					t.Fatal(err)
+				}
+				label := i18n.Shared(a.language(), "desktop.agents.relay.start")
+				for attempt := 0; attempt < 2; attempt++ {
+					click("Start collaboration", "开始自动协作")
+					wait(label)
+					if len(a.prompts.queue) != 1 {
+						t.Fatal("missing native grant")
+					}
+					grant := a.prompts.queue[0]
+					if !strings.Contains(grant.subject, local("Free collaboration", "自由协作")) || strings.Count(grant.text, note) != 1 || strings.Contains(grant.text, "src/search") || fake.count("agents.start") != 0 {
+						t.Fatalf("incorrect grant %q %q", grant.subject, grant.text)
+					}
+					if attempt == 0 {
+						shot("free-grant")
+						h.clickShared("desktop.files.cancel")
+						click("Back to task", "返回任务")
+						wait(note)
+					}
+				}
+				h.sendNamed(label)
+				for i, answer := range []string{"Quick sort implementation", "PASS\nChecked the partition."} {
+					h.awaitWithin(10*time.Second, "workspace session", func() bool {
+						run := a.agentsView.activeRelay
+						return run != nil && run.step.Step == i+1 && run.sessions[i] != nil
+					})
+					r := a.agentsView.activeRelay
+					if r.document != nil || r.step.Scope != "workspace" || r.step.DocumentID != "" || strings.Contains(r.step.Text, "baseline") || strings.Count(r.step.Text, note) != 1 {
+						t.Fatal("workspace run gained a file or repeated input")
+					}
+					if i == 1 && !strings.Contains(r.step.Text, "Quick sort implementation") {
+						t.Fatal("reviewer never received the answer")
+					}
+					c := r.sessions[i]
+					a.post(func(*App) { c.transcript.CanPrompt = true })
+					h.awaitWithin(10*time.Second, "workspace answer", func() bool { return r.phase == relayAnswer && r.turn != 0 })
+					fake.mu.Lock()
+					fake.answers["agents.start"] = "{\"session\":\"s2\"}"
+					fake.mu.Unlock()
+					serial := uint64((i + 1) * 10)
+					turn := r.turn
+					entries := []agents.Entry{{Kind: agents.EntryUser, Serial: serial, Turn: turn, Text: r.step.Text}, {Kind: agents.EntryAssistant, Serial: serial + 1, Turn: turn, Text: answer}}
+					raw, err := json.Marshal(map[string]any{"pages": []any{map[string]any{"reset": true, "revision": serial + 1, "rows": entries, "header": map[string]any{"canPrompt": true}}}})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var update agents.ProjectionBatch
+					if err = json.Unmarshal(raw, &update); err != nil {
+						t.Fatal(err)
+					}
+					session := c.transcript.Session
+					a.post(func(a *App) {
+						applyAgentBatch(&a.agentsView, agents.EventBatch{Next: serial + 2, Events: []agents.SessionEvent{{Sequence: serial + 2, Session: session, Event: agents.Event{Kind: "turnEnded", Turn: turn, Reason: "completed"}}}, Projections: map[string]agents.ProjectionBatch{session: update}}, a.now())
+					})
+				}
+				wait(local("Awaiting acceptance", "待你验收"))
+				h.await("free run released", func() bool { return a.agentsView.activeRelay == nil })
+				if fake.count("agents.start") != 2 || fake.count("agents.prompt") != 2 || h.shows(local("View diff", "查看差异")) {
+					t.Fatal("unexpected run or file actions")
+				}
+				shot("free-result")
+				click("Accept result", "验收结果")
+				click("Confirm acceptance", "确认验收")
+				wait(local("Result accepted", "已验收本次协作结果"))
+				h.chromeAction(core.SetChromeOpen(teamsChrome, false))
+				h.await("close workspace relay", func() bool { return getView() == nil })
+				return
+			}
 			if scenario == "discussion" {
 				fill(local("Goal", "目标"), local("Fix stale results", "修复搜索结果回填"))
 				fill(local("Check", "验收"), local("Only the latest response", "只展示最新回复"))
-				click("Use active file", "记录当前文件")
+				click("Specific file", "指定文件")
+				wait(local("Link active file", "关联当前文件"))
+				click("Link active file", "关联当前文件")
 				click("Create task", "创建任务")
 				wait(local("Start collaboration", "开始自动协作"))
 				note := local("Write a quicksort algorithm", "写一个快速排序算法")
@@ -359,6 +452,16 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 				if h.shows(hint) {
 					t.Fatal("helper survived a successful post")
 				}
+				click("Free collaboration", "自由协作")
+				wait(local("Start collaboration", "开始自动协作"))
+				assign(true)
+				draft := a.prompts.queue[0].text
+				if !strings.Contains(draft, note) || !strings.Contains(draft, local("Fix stale results", "修复搜索结果回填")) ||
+					strings.Contains(draft, "src/search.ts") || strings.Contains(draft, "await find") {
+					t.Fatal("including the task in free mode must not restore a file")
+				}
+				h.clickShared("desktop.files.cancel")
+				click("Back to editing", "返回编辑")
 				click("Quote code", "引用选区")
 				wait(local("Remove quote", "取消引用"))
 				click("Add to chat", "加入讨论")
@@ -403,7 +506,9 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 			if scenario == "files" {
 				fill(local("Goal", "目标"), local("Fix stale results", "修复搜索结果回填"))
 				fill(local("Check", "验收"), local("Last request wins", "只展示最后一次回复"))
-				click("Use active file", "记录当前文件")
+				click("Specific file", "指定文件")
+				wait(local("Link active file", "关联当前文件"))
+				click("Link active file", "关联当前文件")
 				click("Create task", "创建任务")
 				wait(local("Start collaboration", "开始自动协作"))
 				collect("linked")
@@ -503,10 +608,12 @@ func runTeamsWorkbench(t *testing.T, scenario string) {
 				t.Fatal("high frequency success emitted a log")
 			}
 			fill(local("Check", "验收"), local("Clearing the field keeps results empty", "清空后旧请求不会回填列表"))
-			click("Use active file", "记录当前文件")
+			click("Specific file", "指定文件")
+			wait(local("Link active file", "关联当前文件"))
+			click("Link active file", "关联当前文件")
 			wait("v0 · src/search.ts")
-			click("Detach", "取消引用")
-			click("Save selection", "保存选区")
+			click("Detach", "取消关联")
+			click("Link file and save selection", "关联文件并保存选区")
 			wait(local("This selection stays", "初始选区只在任务详情"))
 			shot("selection")
 			click("Create task", "创建任务")

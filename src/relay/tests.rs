@@ -248,3 +248,92 @@ fn collaboration_keeps_an_explicit_code_excerpt_and_omits_the_local_marker() {
     assert!(!run.proposal.text.contains("Selection ·"));
     assert_eq!(run.proposal.text.matches("Code excerpt ·").count(), 1);
 }
+
+#[test]
+fn workspace_consent_and_acceptance_work_without_a_document() {
+    let l = Lang::default();
+    for linked in [false, true] {
+        let db = Store::memory();
+        let file = snapshot("do not share the baseline", 1);
+        let id = db
+            .create("Sort", "ascending", linked.then_some(&file.file))
+            .unwrap();
+        let t = db.task(id).unwrap();
+        let route = Route {
+            task: id,
+            ..Default::default()
+        };
+        db.post(
+            &t,
+            Route {
+                private: true,
+                ..route
+            },
+            "secret",
+        )
+        .unwrap();
+        let mut r = Relay::workspace(&db, &t, Some("use quicksort".into()), l).unwrap();
+        assert_eq!(db.latest_public(id).unwrap(), 0);
+        assert!(r.start(&db, file.clone()).is_err());
+        r.start(&db, None).unwrap();
+        assert_eq!(db.chat(&t, route, i64::MAX, 6).unwrap().len(), 1);
+        assert!(r.reply(&db, file.clone(), "unexpected", l).is_err());
+        for answer in ["first", "REVISE\ncheck empty", "second", "PASS\ncorrect"] {
+            let rendered = r.proposal.wire().to_string();
+            assert!(
+                r.workspace_scope()
+                    && !rendered.contains("documentID")
+                    && !rendered.contains("version")
+            );
+            for forbidden in ["secret", "do not share", "src/search", "baseline"] {
+                assert!(!rendered.contains(forbidden));
+            }
+            if r.proposal.step <= 2 {
+                assert_eq!(rendered.matches("use quicksort").count(), 1);
+            }
+            r.reply(&db, None, answer, l).unwrap();
+        }
+        let done = db.task(id).unwrap();
+        assert!(done.ready() && done.workspace_run && !done.reviewed);
+        assert_eq!(done.file, t.file);
+        assert_eq!(done.revision, 0);
+        assert!(db.accept(&done, &file.file).is_err());
+        db.accept_workspace(&done).unwrap();
+        assert!(db.accept_workspace(&done).is_err());
+        let accepted = db.task(id).unwrap();
+        assert!(accepted.accepted && accepted.workspace_run);
+    }
+}
+
+#[test]
+fn workspace_rejects_a_stale_preview_and_stops_at_the_round_limit() {
+    let (db, r) = run();
+    let t = db.task(r.task).unwrap();
+    let l = Lang::default();
+    let mut stale = Relay::workspace(&db, &t, Some("only after approval".into()), l).unwrap();
+    db.post(
+        &t,
+        Route {
+            task: t.id,
+            ..Default::default()
+        },
+        "changed",
+    )
+    .unwrap();
+    assert!(stale.start(&db, None).is_err());
+    let mut fresh = Relay::workspace(&db, &t, None, l).unwrap();
+    assert!(!fresh.proposal.text.contains("only after approval"));
+    fresh.start(&db, None).unwrap();
+    for i in 1..=3 {
+        assert_eq!(fresh.reply(&db, None, "draft", l), Ok(Outcome::Continue));
+        assert_eq!(
+            fresh.reply(&db, None, "REVISE\ntry again", l),
+            Ok(if i == 3 {
+                Outcome::Limit
+            } else {
+                Outcome::Continue
+            })
+        );
+    }
+    assert!(!db.task(t.id).unwrap().ready());
+}

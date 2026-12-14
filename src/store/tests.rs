@@ -51,3 +51,35 @@ fn a_host_alias_is_valid_but_the_database_itself_cannot_be_a_symlink() {
     assert!(Store::open(&dir).is_err());
     assert!(!outside.exists());
 }
+
+#[test]
+fn version_three_keeps_file_reviews_and_excludes_old_selection_on_free_start() {
+    let temp = Temp::new();
+    let raw = Connection::open(temp.0.join("teams.sqlite3")).unwrap();
+    raw.execute_batch(include_str!("../schema.sql")).unwrap();
+    raw.execute_batch(include_str!("../relay.sql")).unwrap();
+    raw.execute_batch("INSERT INTO tasks(id,goal,criteria,path,base,body,revision,reviewed)
+          VALUES(1,'old','checks','a.js','private code','private code',0,0),
+                (2,'file','checks','b.js','before','after',1,1);
+          INSERT INTO paired_runs(task,run,epoch,expires,step,state) VALUES(2,'r',0,0,2,'ready');
+          INSERT INTO messages(task,channel,author,body,revision)
+          VALUES(1,'room','user','Selection · a.js:1–1\nprivate code',0),(1,'room','user','Sort numbers',0);").unwrap();
+    drop(raw);
+    for _ in 0..2 {
+        let db = Store::open(&temp.0).unwrap();
+        assert_eq!(
+            db.0.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        let task = db.task(1).unwrap();
+        let run =
+            crate::relay::Relay::workspace(&db, &task, None, crate::lang::Lang::default()).unwrap();
+        assert!(run.proposal.text.contains("Sort numbers"));
+        assert!(!run.proposal.text.contains("private code") && !run.proposal.text.contains("a.js"));
+        let reviewed = db.task(2).unwrap();
+        assert!(reviewed.ready() && reviewed.reviewed && !reviewed.workspace_run);
+        assert_eq!(db.accept_workspace(&reviewed), Err(Fault::NoReview));
+        assert_eq!(db.latest_public(1).unwrap(), 2);
+    }
+}

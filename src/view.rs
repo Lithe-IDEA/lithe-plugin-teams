@@ -42,12 +42,28 @@ fn choices(id: String, value: &str, options: &[(&str, &str)]) -> Value {
     json!({"type":"segmented","id":id,"value":value,"options":options})
 }
 
+fn collaboration_mode(id: String, file: bool, l: Lang) -> Value {
+    let mut mode = choices(
+        id,
+        if file { "file" } else { "workspace" },
+        &[
+            ("workspace", l.t("自由协作", "Free collaboration")),
+            ("file", l.t("指定文件", "Specific file")),
+        ],
+    );
+    mode["info"] = json!(l.t(
+        "自由协作不自动附加文件。两位成员仍可按已有权限操作项目。指定文件会核对文件版本，并将快照交给成员。",
+        "Free collaboration attaches no file. Agents retain their project permissions. Specific file checks revisions and shares snapshots.",
+    ));
+    mode
+}
+
 pub fn tasks(p: &Panel, tasks: &[(i64, String)], l: Lang) -> Vec<Value> {
     let mut out = vec![
         label(l.t("新建协作任务", "New task"), "title", "accent"),
         note(l.t(
-            "填写目标和验收条件。要让两位 Agent 自动协作，请关联一个已保存的文件。",
-            "Add a goal and a check. Link a saved file to run with two agents.",
+            "默认自由协作。填写目标即可，按需选择文件。",
+            "Start with a goal. Free collaboration needs no linked file.",
         )),
         field(
             "goal",
@@ -58,21 +74,32 @@ pub fn tasks(p: &Panel, tasks: &[(i64, String)], l: Lang) -> Vec<Value> {
         field(
             "criteria",
             l.t("验收", "Check"),
-            l.t("如何确认已解决？", "How will you verify it?"),
+            if !p.file_mode {
+                l.t("可选，如何验证结果？", "Optional check")
+            } else {
+                l.t("如何确认已解决？", "How will you verify it?")
+            },
             &p.criteria,
         ),
     ];
-    let attach = if let Some(file) = &p.baseline {
+    out.push(collaboration_mode("newMode".into(), p.file_mode, l));
+    if !p.file_mode {
+        out.push(primary("create", l.t("创建任务", "Create task")));
+    } else if let Some(file) = &p.baseline {
         out.push(note(format!("v0 · {}", file.path)));
-        button("detach", l.t("取消引用", "Detach"))
+        out.push(row(vec![
+            primary("create", l.t("创建任务", "Create task")),
+            button("detach", l.t("取消关联", "Detach")),
+        ]));
     } else {
-        button("attach", l.t("记录当前文件", "Use active file"))
-    };
-    let mut buttons = vec![primary("create", l.t("创建任务", "Create task")), attach];
-    if p.baseline.is_none() {
-        buttons.push(button("selected", l.t("保存选区", "Save selection")));
+        out.push(row(vec![
+            button("attach", l.t("关联当前文件", "Link active file")),
+            button(
+                "selected",
+                l.t("关联文件并保存选区", "Link file and save selection"),
+            ),
+        ]));
     }
-    out.push(row(buttons));
     if let Some(quote) = &p.selection {
         out.push(banner(
             l.t(
@@ -83,10 +110,12 @@ pub fn tasks(p: &Panel, tasks: &[(i64, String)], l: Lang) -> Vec<Value> {
         ));
         out.push(note(short(quote, 240)));
     }
-    out.push(note(l.t(
-        "文件基线包含未保存的编辑，仅存于本项目的插件数据目录。",
-        "Baseline includes unsaved changes. Stored in this project's private plugin data.",
-    )));
+    if p.baseline.is_some() {
+        out.push(note(l.t(
+            "文件基线包含未保存的编辑，仅存于本项目的插件数据目录。",
+            "Baseline includes unsaved changes. Stored in this project's private plugin data.",
+        )));
+    }
     if !p.notice.is_empty() {
         out.push(banner(&p.notice, "accent"));
     }
@@ -147,8 +176,6 @@ fn state(t: &Task, l: Lang) -> (&'static str, &'static str) {
         (l.t("已收到审查意见", "Feedback received"), "accent")
     } else if t.changed() {
         (l.t("待审查", "Needs review"), "warning")
-    } else if t.file.is_none() {
-        (l.t("仅讨论", "Discussion only"), "secondary")
     } else if !t.run_state.is_empty() {
         (l.t("已停止", "Stopped"), "warning")
     } else {
@@ -178,13 +205,17 @@ fn header(p: &Panel, t: &Task, l: Lang) -> Vec<Value> {
         row(top),
         json!({"type":"label","style":"title","text":short(&t.goal,160)}),
     ];
-    let file = t
-        .file
-        .as_ref()
-        .map_or(l.t("未关联文件", "No file linked"), |f| {
-            f.path.as_str()
-        });
-    out.push(note(format!("T{} · {} · v{}", t.id, file, t.revision)));
+    if t.workspace_run && (t.ready() || t.accepted || t.running()) {
+        out.push(note(format!(
+            "T{} · {}",
+            t.id,
+            l.t("自由协作", "Free collaboration")
+        )));
+    } else if p.file_mode || t.accepted || t.ready() || (p.overview && t.reviewed) {
+        if let Some(file) = &t.file {
+            out.push(note(format!("T{} · {} · v{}", t.id, file.path, t.revision)));
+        }
+    }
     if !p.notice.is_empty() {
         out.push(banner(&p.notice, "accent"));
     }
@@ -234,7 +265,11 @@ fn next_step(out: &mut Vec<Value>, p: &Panel, t: &Task, l: Lang) {
         if !p.overview {
             out.push(primary(
                 p.action("details"),
-                l.t("查看改动并验收", "Review changes"),
+                if t.workspace_run {
+                    l.t("查看结果并验收", "Review result")
+                } else {
+                    l.t("查看改动并验收", "Review changes")
+                },
             ));
         }
         return;
@@ -258,10 +293,21 @@ fn next_step(out: &mut Vec<Value>, p: &Panel, t: &Task, l: Lang) {
     }
     // Private messages have their own recipient and preview. Never put a
     // second primary action for both participants above a private composer.
-    if !p.relays || (p.picker && p.route.private && !p.overview) {
+    if p.route.private || p.manual {
         return;
     }
-    if t.file.is_none() {
+    out.push(collaboration_mode(p.action("mode"), p.file_mode, l));
+    if !p.relays {
+        return;
+    }
+    if !p.file_mode && !p.workspace_relays {
+        out.push(note(l.t(
+            "当前版本不支持自由协作。请更新桌面端，或手动选择指定文件。",
+            "Update the desktop for free collaboration or explicitly choose a file.",
+        )));
+        return;
+    }
+    if p.file_mode && t.file.is_none() {
         out.push(primary(
             p.action("capture"),
             l.t("关联当前文件", "Link active file"),
@@ -296,10 +342,13 @@ fn next_step(out: &mut Vec<Value>, p: &Panel, t: &Task, l: Lang) {
     if p.file_issue.is_some() {
         return;
     }
-    out.push(note(l.t(
-        "确认后，一人修改代码，另一人审查。最多 3 轮，最后由你验收。",
-        "After you confirm, one agent edits and the other reviews. Up to 3 rounds, then you decide.",
-    )));
+    out.push(note(if p.file_mode {
+        l.t("确认后，一人修改代码，另一人审查。最多 3 轮，最后由你验收。",
+            "After you confirm, one agent edits and the other reviews. Up to 3 rounds, then you decide.")
+    } else {
+        l.t("按需求实现和审查，不附加文件。最多 3 轮，最后由你验收。",
+            "Work from the request without attaching a file. Up to 3 rounds, then you decide.")
+    }));
 }
 
 fn run_notice(t: &Task, l: Lang) -> Option<Value> {
@@ -468,7 +517,11 @@ fn history(out: &mut Vec<Value>, p: &Panel, db: &Store, t: &Task, l: Lang) -> Re
         .skip(messages.len().saturating_sub(PAGE as usize));
     for msg in entries {
         let mut head = vec![label(
-            format!("{} · v{}", l.speaker(&msg.author), msg.revision),
+            if t.file.is_some() && p.file_mode {
+                format!("{} · v{}", l.speaker(&msg.author), msg.revision)
+            } else {
+                l.speaker(&msg.author).to_owned()
+            },
             "caption",
             if msg.revision < t.revision {
                 "muted"
@@ -503,12 +556,12 @@ fn history(out: &mut Vec<Value>, p: &Panel, db: &Store, t: &Task, l: Lang) -> Re
 fn delivery_summary(t: &Task, route: crate::store::Route, scope: Scope, l: Lang) -> &'static str {
     if scope == Scope::Messages {
         l.t("仅含消息，不附任务背景", "Messages without task context")
-    } else if !route.private && route.who == Role::Review && t.changed() {
+    } else if scope.reviews_file(t, route) {
         l.t(
             "含目标、验收条件和两版文件全文",
             "Goal, checks and both full file versions",
         )
-    } else if t.file.is_some() {
+    } else if scope == Scope::File {
         l.t("含目标、验收条件和文件路径", "Goal, checks and file path")
     } else {
         l.t("含目标和验收条件", "Goal and checks")
@@ -586,7 +639,7 @@ fn composer(p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<Vec<Value>> {
             let can_replay = cursor.through > db.chat_start(t, route)?;
             let has_input = p.composer().is_some_and(Composer::has_content);
             if p.scope == Scope::Task || has_input || !db.unread(route, cursor, 1)?.is_empty() {
-                out.push(note(delivery_summary(t, route, p.scope, l)));
+                out.push(note(delivery_summary(t, route, p.draft_scope(t), l)));
                 actions.push(action(
                     p,
                     "prepare",
@@ -699,10 +752,17 @@ fn composer(p: &Panel, db: &Store, t: &Task, l: Lang) -> Result<Vec<Value>> {
             "Only the selected agent. Send in the agent tab after preview.",
         )
     } else {
-        l.t(
-            "点「加入讨论」保存，启动协作时一起交给成员。",
-            "Add to chat saves a note to share when the task starts.",
-        )
+        if p.workspace_relays && !p.file_mode {
+            l.t(
+                "可直接开始协作。授权后，本条消息会加入讨论。",
+                "Start directly. Approval adds this message to the discussion.",
+            )
+        } else {
+            l.t(
+                "点「加入讨论」保存，启动协作时一起交给成员。",
+                "Add to chat saves a note to share when the task starts.",
+            )
+        }
     }));
     Ok(out)
 }
@@ -716,12 +776,20 @@ fn relay_panel(
     let step = r.proposal.step;
     let mut out = vec![
         label(&t.goal, "title", "accent"),
-        note(format!(
-            "T{} · {} · v{}",
-            t.id,
-            t.file.as_ref().map_or("", |f| f.path.as_str()),
-            t.revision
-        )),
+        if r.workspace_scope() {
+            note(format!(
+                "T{} · {}",
+                t.id,
+                l.t("自由协作", "Free collaboration")
+            ))
+        } else {
+            note(format!(
+                "T{} · {} · v{}",
+                t.id,
+                t.file.as_ref().map_or("", |f| f.path.as_str()),
+                t.revision
+            ))
+        },
     ];
     if p.picker {
         out.push(pair(p, l, false));
@@ -736,7 +804,7 @@ fn relay_panel(
             l.t("选择 Agent 并启动", "Choose agents and start")
         },
     );
-    offer["agentRelay"] = json!(r.proposal);
+    offer["agentRelay"] = r.proposal.wire();
     offer["enabled"] = json!(!r.started);
     if !r.started {
         out.push(label(
@@ -745,8 +813,20 @@ fn relay_panel(
             "accent",
         ));
         out.push(body(&t.criteria));
-        out.push(note(l.t("共享目标、验收条件、文件快照、已记录的讨论和每轮最终回复。私聊和草稿不会共享。",
+        if r.workspace_scope() {
+            out.push(note(l.t("只共享目标、验收条件、公开讨论和最终回复。Agent 可按已有权限操作项目。","Share the goal, checks, public discussion and final replies. Agents retain project permissions.")));
+            if let Some(input) = &r.staged {
+                out.push(label(
+                    l.t("授权后加入讨论", "Added to chat on approval"),
+                    "strong",
+                    "accent",
+                ));
+                out.push(body(&short(input, 240)));
+            }
+        } else {
+            out.push(note(l.t("共享目标、验收条件、文件快照、已记录的讨论和每轮最终回复。私聊和草稿不会共享。",
           "Share the goal, checks, file snapshots, saved discussion and final replies. Private messages and drafts stay out.")));
+        }
         out.push(note(l.t("最多 3 轮或 15 分钟，关闭侧栏即停止。审查通过后由你验收。",
           "Up to 3 rounds or 15 minutes. Closing the panel stops the run. You decide whether to accept.")));
         out.push(row(vec![
@@ -765,10 +845,17 @@ fn relay_panel(
             "strong",
             "accent",
         ));
-        out.push(note(l.t(
-            "请保留侧栏和关联文件。工具授权在各自的会话中处理。",
-            "Keep this panel and the file open. Check each agent tab for tool requests.",
-        )));
+        out.push(note(if r.workspace_scope() {
+            l.t(
+                "请保留侧栏，工具授权在各自的会话中处理。",
+                "Keep this panel open. Check each agent tab for tool requests.",
+            )
+        } else {
+            l.t(
+                "请保留侧栏和关联文件。工具授权在各自的会话中处理。",
+                "Keep this panel and the file open. Check each agent tab for tool requests.",
+            )
+        }));
         out.push(offer);
         timeline(&mut out, p, db, t, l)?;
     }
@@ -786,16 +873,24 @@ fn timeline(out: &mut Vec<Value>, p: &Panel, db: &Store, t: &Task, l: Lang) -> R
         .filter(|m| m.author != "user")
     {
         let (name, tone) = match (m.author.as_str(), m.text.lines().next().unwrap_or_default()) {
-            ("review", v) if v == format!("PASS v{}", m.revision) => {
+            ("review", v) if v == format!("PASS v{}", m.revision) || v == "PASS" => {
                 (l.t("审查通过", "Review passed"), "success")
             }
-            ("review", v) if v == format!("REVISE v{}", m.revision) => {
+            ("review", v) if v == format!("REVISE v{}", m.revision) || v == "REVISE" => {
                 (l.t("需要返工", "Changes requested"), "warning")
             }
             _ => (l.speaker(&m.author), "secondary"),
         };
         let content = vec![
-            label(format!("{name} · v{}", m.revision), "caption", tone),
+            label(
+                if t.workspace_run {
+                    name.to_owned()
+                } else {
+                    format!("{name} · v{}", m.revision)
+                },
+                "caption",
+                tone,
+            ),
             body(&short(&m.text, 180)),
         ];
         if p.picker {
@@ -821,6 +916,35 @@ fn overview(out: &mut Vec<Value>, p: &Panel, db: &Store, t: &Task, l: Lang) -> R
                 l.t("查看初始选区", "View initial selection"),
             ));
         }
+    }
+    if t.workspace_run && (t.accepted || t.ready()) {
+        if t.accepted {
+            out.push(banner(
+                l.t(
+                    "已验收本次协作结果，未提交或合并。",
+                    "Result accepted. Nothing was committed or merged.",
+                ),
+                "success",
+            ));
+        } else {
+            out.push(banner(
+                l.t(
+                    "审查通过。请核对本次回复和项目改动后再验收。",
+                    "Review passed. Check the replies and any project changes before accepting.",
+                ),
+                "success",
+            ));
+            if p.confirm == Some((t.id, t.epoch)) {
+                out.push(row(vec![
+                    primary(p.action("accept"), l.t("确认验收", "Confirm acceptance")),
+                    button(p.action("dismiss"), l.t("取消", "Cancel")),
+                ]));
+            } else {
+                out.push(primary(p.action("check"), l.t("验收结果", "Accept result")));
+            }
+        }
+        timeline(out, p, db, t, l)?;
+        return Ok(());
     }
     if t.accepted {
         out.push(banner(
@@ -869,7 +993,7 @@ fn overview(out: &mut Vec<Value>, p: &Panel, db: &Store, t: &Task, l: Lang) -> R
         timeline(out, p, db, t, l)?;
     }
     if t.active() {
-        if t.file.is_some() || !p.relays {
+        if p.file_mode && (t.file.is_some() || !p.relays) {
             out.push(button(
                 p.action("capture"),
                 if t.file.is_some() {

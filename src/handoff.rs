@@ -12,6 +12,13 @@ pub enum Scope {
     #[default]
     Messages,
     Task,
+    File,
+}
+
+impl Scope {
+    pub fn reviews_file(self, task: &Task, route: Route) -> bool {
+        self == Self::File && !route.private && route.who == Role::Review && task.changed()
+    }
 }
 
 #[derive(Debug)]
@@ -68,15 +75,23 @@ fn heading(message: &Message, lang: Lang) -> String {
     )
 }
 
-fn task_context(task: &Task, route: Route, lang: Lang, review: bool) -> Result<String> {
-    let mut text = format!("Lithe Teams · T{} · v{} · {} · {}\n{}\n\n{}\n{}\n\n{}\n{}\n",
-        task.id, task.revision, if route.private {lang.t("私聊","Private")} else {lang.t("讨论","Discussion")},
+fn task_context(task: &Task, route: Route, lang: Lang, scope: Scope) -> Result<String> {
+    let version = if scope == Scope::File {
+        format!(" · v{}", task.revision)
+    } else {
+        String::new()
+    };
+    let mut text = format!("Lithe Teams · T{}{version} · {} · {}\n{}\n\n{}\n{}\n\n{}\n{}\n",
+        task.id, if route.private {lang.t("私聊","Private")} else {lang.t("讨论","Discussion")},
         lang.name(route.who), match route.who {
             Role::Build => lang.t("请说明实现、验证结果与尚未解决的问题。","Describe the implementation, checks and unresolved issues."),
+            Role::Review if scope != Scope::File => lang.t("请只审查并说明结论和依据。请勿修改文件。",
+                "Review only. Explain your conclusion and the evidence. Do not edit files."),
             Role::Review => lang.t("请只审查并反馈。注明版本、文件、行号和复现条件。请勿修改文件。",
                 "Review only. Include the version, file, lines and reproduction steps. Do not edit files."),
         }, lang.t("目标","Goal"),task.goal,lang.t("验收条件","Acceptance criteria"),task.criteria);
-    if let Some(file) = &task.file {
+    if scope == Scope::File {
+        let file = task.file.as_ref().ok_or(Fault::Missing)?;
         writeln!(
             text,
             "\n{} · {}",
@@ -84,7 +99,7 @@ fn task_context(task: &Task, route: Route, lang: Lang, review: bool) -> Result<S
             file.path
         )
         .unwrap();
-        if review {
+        if scope.reviews_file(task, route) {
             let base = task.base.as_ref().ok_or(Fault::Missing)?;
             // JSON strings preserve even CRLF, tabs and control characters exactly.
             writeln!(text,"{}\n{}",lang.t(
@@ -109,11 +124,9 @@ pub fn prepare(
     }
     let cursor = db.discussion_cursor(task, route)?;
     let messages = db.unread(route, cursor, HISTORY_LIMIT + 1)?;
-    let review =
-        scope == Scope::Task && route.who == Role::Review && !route.private && task.changed();
     let mut text = match scope {
         Scope::Messages => String::new(),
-        Scope::Task => task_context(task, route, lang, review)?,
+        Scope::Task | Scope::File => task_context(task, route, lang, scope)?,
     };
     let mut remaining = MAX_DRAFT
         .checked_sub(text.chars().count() + 600)
@@ -225,14 +238,16 @@ pub fn prepare(
             epoch: task.epoch,
             revision: task.revision,
             next,
-            review: review && !more,
+            review: scope.reviews_file(task, route) && !more,
             staged: None,
         },
         draft: AgentDraft {
-            // A message-only handoff must not resume a tab containing a prior task prompt.
+            // Existing task tabs may contain file snapshots. Neither a free
+            // handoff nor a message-only one should resume those sessions.
             thread: match scope {
                 Scope::Messages => format!("{}.messages", route.thread()),
-                Scope::Task => route.thread(),
+                Scope::Task => format!("{}.free", route.thread()),
+                Scope::File => route.thread(),
             },
             recipient: route.target(),
             text,

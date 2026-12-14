@@ -60,6 +60,7 @@ impl Teams {
             let mut db = Store::open(&directory)?;
             let mut p = Panel::new(directory, event.agent_drafts);
             p.relays = event.agent_relays;
+            p.workspace_relays = event.agent_workspace_relays;
             p.picker = event.agent_picker;
             if let Some((id, _)) = db.tasks(i64::MAX)?.first() {
                 p.open_saved(&db.task(*id)?);
@@ -98,10 +99,14 @@ impl Teams {
                 panel.pending.clear();
             }
             let mut db = Store::open(&panel.directory)?;
-            if panel.relays && !event.agent_relays {
+            if (panel.relays && !event.agent_relays)
+                || (!event.agent_workspace_relays
+                    && panel.relay.as_ref().is_some_and(|r| r.workspace_scope()))
+            {
                 panel.stop_pair(&db)?;
             }
             panel.relays = event.agent_relays;
+            panel.workspace_relays = event.agent_workspace_relays;
             if panel.picker != event.agent_picker {
                 panel.picker = event.agent_picker;
                 panel.pending.clear();
@@ -190,6 +195,8 @@ pub struct Panel {
     directory: PathBuf,
     pub supported: bool,
     pub relays: bool,
+    pub workspace_relays: bool,
+    pub file_mode: bool,
     pub picker: bool,
     pub manual: bool,
     pub scope: Scope,
@@ -275,6 +282,30 @@ impl Panel {
         Ok(())
     }
 
+    // A visible room input can go straight to the consent sheet. Only the
+    // grant commits it. A hidden composer, including a private one, stays local.
+    fn preview_workspace(&mut self, db: &Store, task: &Task, lang: Lang) -> Result<()> {
+        let input = if !self.overview && !self.route.private && !self.manual {
+            self.composer()
+                .filter(|c| c.has_content())
+                .map(|c| format!("{}\n{}", c.quote, c.body).trim().to_owned())
+        } else {
+            None
+        };
+        self.file_issue = None;
+        match Relay::workspace(db, task, input, lang) {
+            Ok(relay) => self.relay = Some(relay),
+            Err(Fault::TooLarge) => {
+                self.notice = lang.t(
+                    "讨论内容过长，尚未启动。请精简输入，或在「全部任务」中新建任务。",
+                    "The discussion is too long to start. Shorten your input or create a task in All tasks.",
+                ).into();
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
     /// Record only a saved version the user has explicitly chosen. Another
     /// save or reopening the file invalidates that choice. Building the
     /// proposal and capturing the version either both succeed or both roll back.
@@ -345,8 +376,12 @@ impl Panel {
         if run.node() != node || (kind == Kind::AgentRelayStart) == run.started {
             return Ok(());
         }
-        let result = editor
-            .relay_snapshot(&run.proposal.document_id)
+        let publish = kind == Kind::AgentRelayStart && run.staged.is_some();
+        let result = run
+            .proposal
+            .document_id()
+            .map(|id| editor.relay_snapshot(id))
+            .transpose()
             .and_then(|doc| {
                 if kind == Kind::AgentRelayStart {
                     run.start(db, doc)?;
@@ -356,7 +391,12 @@ impl Panel {
                 }
             });
         match result {
-            Ok(Outcome::Continue) => (),
+            Ok(Outcome::Continue) => {
+                if publish {
+                    self.composers.remove(&self.composer_route(self.route));
+                    self.before = i64::MAX;
+                }
+            }
             Ok(_) => {
                 // The final step has already ended the lease. Always leave a
                 // private channel before showing shared evidence for the run.
@@ -477,7 +517,7 @@ impl Panel {
         // host restores the previous local choice when returning to a route.
         // Composer inputs and delivery actions, by contrast, belong to one route.
         match action {
-            "tab" | "member" | "pair" | "audience" | "assignee" => {
+            "tab" | "member" | "pair" | "audience" | "assignee" | "mode" => {
                 format!("{action}.t{}", self.route.task)
             }
             "body" => format!("body.{}", self.composer_route(self.route).thread()),
@@ -495,6 +535,9 @@ impl Panel {
     }
 
     fn select(&mut self, id: i64) {
+        self.file_mode = false;
+        self.baseline = None;
+        self.selection = None;
         self.file_issue = None;
         self.landing = false;
         self.detail = None;
@@ -517,7 +560,20 @@ impl Panel {
         self.notice.clear();
         self.confirm = None;
         self.detail = None;
-        if self.landing {
+        if (self.landing && node == "newMode")
+            || (!self.landing && self.supported && node == self.action("mode"))
+        {
+            self.file_mode = match value {
+                "workspace" => false,
+                "file" => true,
+                _ => return Err(Fault::Invalid),
+            };
+            if !self.file_mode {
+                self.baseline = None;
+                self.selection = None;
+            }
+            self.file_issue = None;
+        } else if self.landing {
             match node {
                 "goal" => self.goal = clean(value),
                 "criteria" => self.criteria = clean(value),
@@ -577,9 +633,10 @@ impl Panel {
         })?;
         self.goal.clear();
         self.criteria.clear();
-        self.baseline = None;
+        let linked = self.baseline.take().is_some();
         self.selection = None;
         self.select(id);
+        self.file_mode = linked;
         Ok(())
     }
 
@@ -591,15 +648,49 @@ impl Panel {
         lang: Lang,
     ) -> Result<()> {
         match node {
-            "create" => self.create(db)?,
-            "attach" => {
-                self.baseline = Some(editor.current()?);
-                self.selection = None;
+            "create" if !self.file_mode || self.baseline.is_some() => {
+                if self.baseline.is_none()
+                    && !self.goal.trim().is_empty()
+                    && self.criteria.trim().is_empty()
+                {
+                    self.criteria = lang
+                        .t(
+                            "完成目标，说明结果与验证情况。",
+                            "Meet the goal and explain the result and checks.",
+                        )
+                        .into();
+                }
+                self.create(db)?
             }
-            "selected" => {
-                let (file, quote) = editor.selected(lang.t("选区", "Selection"))?;
-                self.baseline = Some(file);
-                self.selection = Some(clean(&quote));
+            "attach" | "selected" if self.file_mode => {
+                let selected = if node == "selected" {
+                    editor
+                        .selected(lang.t("选区", "Selection"))
+                        .map(|(file, quote)| (file, Some(clean(&quote))))
+                } else {
+                    editor.current().map(|file| (file, None))
+                };
+                match selected {
+                    Ok((file, selection)) => {
+                        self.baseline = Some(file);
+                        self.selection = selection;
+                    }
+                    Err(Fault::Missing | Fault::Selection) => {
+                        self.notice = if node == "selected" {
+                            lang.t(
+                                "请先在项目文件中选择代码。",
+                                "Select code in a project file first.",
+                            )
+                        } else {
+                            lang.t(
+                                "请打开要关联的项目文件，或切回自由协作。",
+                                "Open a project file to link or switch to free collaboration.",
+                            )
+                        }
+                        .into();
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             "detach" => {
                 self.baseline = None;
@@ -624,6 +715,8 @@ impl Panel {
         }
         if node == "tasks" {
             self.landing = true;
+            self.file_mode = false;
+            self.file_issue = None;
             self.confirm = None;
             return Ok(());
         }
@@ -713,34 +806,52 @@ impl Panel {
                     .into();
             }
             "auto" | "captureAuto"
-                if self.relays && self.supported && !task.ready() && task.file.is_some() =>
+                if self.relays && self.supported && !task.ready() && !route.private =>
             {
                 if self.pending.keys().any(|k| k.task == task.id) {
                     return Err(Fault::Busy);
                 }
-                let check = editor.check_file(task.file.as_ref().ok_or(Fault::Missing)?)?;
-                self.check_collaboration(db, &task, check, action == "captureAuto", lang)?;
+                if self.file_mode {
+                    let Some(linked) = task.file.as_ref() else {
+                        return Ok(());
+                    };
+                    let check = editor.check_file(linked)?;
+                    self.check_collaboration(db, &task, check, action == "captureAuto", lang)?;
+                } else if self.workspace_relays && action == "auto" {
+                    self.preview_workspace(db, &task, lang)?;
+                }
             }
             "manual" if self.picker && !route.private => {
                 self.manual = true;
                 self.scope = Scope::Messages;
             }
             "cancelManual" if !route.private => self.room(),
-            "capture" => {
-                let file = editor.current()?;
+            "capture" if self.file_mode => {
+                let file = match editor.current() {
+                    Ok(file) => file,
+                    Err(Fault::Missing) => {
+                        self.notice=lang.t("请先在编辑器打开要关联的文件，或切回自由协作。","Open the file to link in the editor or switch to free collaboration.").into();
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
                 self.notice = if db.capture(&task, &file)? {
                     lang.t(
-                        "已记录。请在讨论区选择审查成员。",
-                        "Captured. Choose Reviewer in Discussion.",
+                        "已记录文件，可开始协作。",
+                        "File recorded. You can start collaboration.",
                     )
                 } else {
                     lang.t("文件与记录一致。", "The file matches the recorded version.")
                 }
                 .into();
             }
-            "check" if task.reviewed => self.confirm = Some((task.id, task.epoch)),
+            "check" if task.reviewed || task.ready() => self.confirm = Some((task.id, task.epoch)),
             "accept" if confirmation == Some((task.id, task.epoch)) => {
-                db.accept(&task, &editor.current()?)?
+                if task.workspace_run && task.ready() {
+                    db.accept_workspace(&task)?
+                } else {
+                    db.accept(&task, &editor.current()?)?
+                }
             }
             "dismiss" => (),
             "withdraw" => {
@@ -773,6 +884,18 @@ impl Panel {
         Ok(())
     }
 
+    /// Including the task never opts in to a historical attachment. This
+    /// applies equally to private chats and to the manual-only host.
+    pub fn draft_scope(&self, task: &Task) -> Scope {
+        if self.picker && !self.route.private && self.scope == Scope::Messages {
+            Scope::Messages
+        } else if self.file_mode && task.file.is_some() {
+            Scope::File
+        } else {
+            Scope::Task
+        }
+    }
+
     fn prepare(&mut self, db: &Store, task: &Task, lang: Lang, replay: bool) -> Result<()> {
         if self.picker && self.route.member.is_none() {
             return Err(Fault::Invalid);
@@ -781,11 +904,7 @@ impl Panel {
             return Err(Fault::Busy);
         }
         let request = db.atomic(|| {
-            let scope = if self.picker && !self.route.private {
-                self.scope
-            } else {
-                Scope::Task
-            };
+            let scope = self.draft_scope(task);
             let mut pending = prepare(db, task, self.route, lang, scope, replay)?;
             if let Some(c) = self.composer().filter(|c| c.has_content()) {
                 pending.stage(db, format!("{}\n{}", c.quote, c.body), lang)?;

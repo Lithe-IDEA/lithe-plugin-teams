@@ -28,7 +28,9 @@ func exerciseTeamsPair(t *testing.T, h *harness, fake *agentCore, local func(str
 	wait(local("Create task", "创建任务"))
 	fill(local("Goal", "目标"), local("Fix stale results", "修复重复请求"))
 	fill(local("Check", "验收"), local("Show only the latest response.", "只展示最后一次回复。"))
-	click("Use active file", "记录当前文件")
+	click("Specific file", "指定文件")
+	wait(local("Link active file", "关联当前文件"))
+	click("Link active file", "关联当前文件")
 	wait("src/pair.js")
 	first := a.agentsView.catalog[0]
 	first.DisplayName = "Maple"

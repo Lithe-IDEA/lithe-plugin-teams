@@ -26,18 +26,35 @@ impl Store {
         )?)
     }
 
-    pub fn claim(&self, r: &Relay) -> Result<()> {
-        self.atomic(||{
+    pub fn claim(&self, r: &Relay) -> Result<i64> {
+        self.atomic(|| {
             self.update(
-                "UPDATE tasks SET epoch=epoch+1,reviewed=0 WHERE id=?1 AND epoch=?2 AND NOT accepted AND NOT paused
+                "UPDATE tasks SET epoch=epoch+1,reviewed=0
+                 WHERE id=?1 AND epoch=?2 AND NOT accepted AND NOT paused
                  AND NOT EXISTS(SELECT 1 FROM paired_runs WHERE task=?1 AND state='running' AND expires>unixepoch())",
-                params![r.task,r.epoch])?;
-            if self.latest_public(r.task)?!=r.through {return Err(Fault::Stale)}
-            self.0.execute("INSERT INTO paired_runs(task,run,epoch,expires,step,state)
-            VALUES(?1,?2,?3,unixepoch()+900,1,'running') ON CONFLICT(task) DO UPDATE SET
-            run=excluded.run, epoch=excluded.epoch, expires=excluded.expires, step=1, state='running'",
-            params![r.task,r.proposal.run,r.epoch+1])?;
-            Ok(())
+                params![r.task, r.epoch],
+            )?;
+            if self.latest_public(r.task)? != r.through {
+                return Err(Fault::Stale);
+            }
+            // The room message and the single-use lease are committed together.
+            let mut through = r.through;
+            if let Some(body) = &r.staged {
+                self.update(
+                    "INSERT INTO messages(task,channel,author,body,revision)
+                     SELECT id,'room','user',?1,revision FROM tasks WHERE id=?2",
+                    params![body, r.task],
+                )?;
+                through = self.0.last_insert_rowid();
+            }
+            self.0.execute(
+                "INSERT INTO paired_runs(task,run,epoch,expires,step,state,workspace)
+                 VALUES(?1,?2,?3,unixepoch()+900,1,'running',?4) ON CONFLICT(task) DO UPDATE SET
+                 run=excluded.run, epoch=excluded.epoch, expires=excluded.expires,
+                 step=1, state='running', workspace=excluded.workspace",
+                params![r.task, r.proposal.run, r.epoch+1, r.workspace_scope()],
+            )?;
+            Ok(through)
         })
     }
 
@@ -53,7 +70,7 @@ impl Store {
     pub fn commit_step(
         &self,
         r: &Relay,
-        snapshot: &Snapshot,
+        snapshot: Option<&Snapshot>,
         reply: &str,
         outcome: Outcome,
     ) -> Result<()> {
@@ -63,21 +80,39 @@ impl Store {
         } else {
             step
         };
-        self.atomic(||{
-            self.update("UPDATE paired_runs SET step=?1,epoch=epoch+1,state=?2
-             WHERE task=?3 AND run=?4 AND epoch=?5 AND step=?6 AND expires>unixepoch() AND state='running'",
-             params![next,outcome.key(),r.task,r.proposal.run,r.epoch,step])?;
-            if self.latest_public(r.task)?!=r.through{return Err(Fault::Stale)}
-            self.update("UPDATE tasks SET body=?1,revision=revision+(body<>?1),epoch=epoch+1,reviewed=?2
-            WHERE id=?3 AND epoch=?4 AND path=?5 AND NOT paused AND NOT accepted",
-            params![snapshot.file.text,outcome==Outcome::Ready,r.task,r.epoch,snapshot.file.path])?;
-            self.0.execute("INSERT INTO receipts(node,task,channel,recipient,through,consumed)
-                    VALUES(?1,?2,'room',?3,?4,0)",
-                    params![r.node(),r.task,r.role().key(),r.through])?;
-            self.0.execute("INSERT INTO messages(task,channel,author,body,revision)
-                    SELECT id,'room',?1,?2,revision FROM tasks WHERE id=?3",
-                    params![r.role().key(),clean(reply),r.task])?;
-            Ok(())
+        self.atomic(|| {
+            self.update(
+                "UPDATE paired_runs SET step=?1,epoch=epoch+1,state=?2
+                 WHERE task=?3 AND run=?4 AND epoch=?5 AND step=?6 AND expires>unixepoch()
+                 AND state='running' AND workspace=?7",
+                params![next, outcome.key(), r.task, r.proposal.run, r.epoch, step, snapshot.is_none()],
+            )?;
+            if self.latest_public(r.task)? != r.through {
+                return Err(Fault::Stale);
+            }
+            if let Some(snapshot) = snapshot {
+                self.update(
+                    "UPDATE tasks SET body=?1,revision=revision+(body<>?1),epoch=epoch+1,reviewed=?2
+                     WHERE id=?3 AND epoch=?4 AND path=?5 AND NOT paused AND NOT accepted",
+                    params![snapshot.file.text, outcome == Outcome::Ready, r.task, r.epoch, snapshot.file.path],
+                )?;
+            } else {
+                // A workspace verdict must not mark the stored document as reviewed.
+                self.update(
+                    "UPDATE tasks SET epoch=epoch+1 WHERE id=? AND epoch=? AND NOT paused AND NOT accepted",
+                    params![r.task, r.epoch],
+                )?;
+            }
+            self.0.execute(
+                "INSERT INTO receipts(node,task,channel,recipient,through,consumed)
+                 VALUES(?1,?2,'room',?3,?4,0)",
+                params![r.node(), r.task, r.role().key(), r.through],
+            )?;
+            self.update(
+                "INSERT INTO messages(task,channel,author,body,revision)
+                 SELECT id,'room',?1,?2,revision FROM tasks WHERE id=?3",
+                params![r.role().key(), clean(reply), r.task],
+            )
         })
     }
 }

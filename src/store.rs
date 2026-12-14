@@ -133,6 +133,7 @@ pub struct Task {
     pub accepted: bool,
     pub reviewed: bool,
     pub run_state: String,
+    pub workspace_run: bool,
 }
 
 impl Task {
@@ -149,7 +150,7 @@ impl Task {
         self.run_state == "running"
     }
     pub fn ready(&self) -> bool {
-        self.reviewed && self.run_state == "ready"
+        (self.workspace_run || self.reviewed) && self.run_state == "ready"
     }
 }
 
@@ -226,7 +227,7 @@ impl Store {
         Self::init(Connection::open_in_memory().unwrap()).unwrap()
     }
 
-    fn init(db: Connection) -> Result<Self> {
+    fn init(mut db: Connection) -> Result<Self> {
         db.busy_timeout(Duration::from_millis(500))?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;",
@@ -235,11 +236,19 @@ impl Store {
         match version {
             0 => db.execute_batch(include_str!("schema.sql"))?,
             1 => db.execute_batch("BEGIN IMMEDIATE; ALTER TABLE receipts ADD COLUMN consumed INTEGER NOT NULL DEFAULT 0; PRAGMA user_version=2; COMMIT;")?,
-            2 | 3 => (),
+            2..=4 => (),
             _ => return Err(Fault::Storage),
         }
         if version < 3 {
             db.execute_batch(include_str!("relay.sql"))?;
+        }
+        if version < 4 {
+            // A second window may have completed the migration while we waited.
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if tx.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? == 3 {
+                tx.execute_batch("ALTER TABLE paired_runs ADD COLUMN workspace INTEGER NOT NULL DEFAULT 0 CHECK(workspace IN (0,1)); PRAGMA user_version=4;")?;
+            }
+            tx.commit()?;
         }
         Ok(Self(db))
     }
@@ -284,13 +293,14 @@ impl Store {
     pub fn task(&self, id: i64) -> Result<Task> {
         self.0.query_row(
             "SELECT t.id,goal,criteria,path,base,body,revision,t.epoch,paused,accepted,reviewed,
-              CASE WHEN r.state='running' AND r.expires<=unixepoch() THEN 'stopped' ELSE COALESCE(r.state,'') END
+              CASE WHEN r.state='running' AND r.expires<=unixepoch() THEN 'stopped' ELSE COALESCE(r.state,'') END,
+              COALESCE(r.workspace,0)
              FROM tasks t LEFT JOIN paired_runs r ON r.task=t.id AND r.epoch=t.epoch WHERE t.id=?",
             [id], |row| {
                 let path: Option<String> = row.get(3)?;
                 let file = match path { Some(path) => Some(File{path, text:row.get(5)?}), None => None };
                 Ok(Task { id:row.get(0)?, goal:row.get(1)?, criteria:row.get(2)?, base:row.get(4)?, file,
-                    revision:row.get(6)?, epoch:row.get(7)?, paused:row.get(8)?, accepted:row.get(9)?, reviewed:row.get(10)?,run_state:row.get(11)? })
+                    revision:row.get(6)?, epoch:row.get(7)?, paused:row.get(8)?, accepted:row.get(9)?, reviewed:row.get(10)?,run_state:row.get(11)?,workspace_run:row.get(12)? })
             }).optional()?.ok_or(Fault::Stale)
     }
 
@@ -322,6 +332,25 @@ impl Store {
             params![file.path, file.text, task.id, task.epoch],
         )?;
         Ok(true)
+    }
+
+    /// A workspace verdict covers this run only, never the saved file revision.
+    pub fn accept_workspace(&self, task: &Task) -> Result<()> {
+        if !task.workspace_run || !task.ready() {
+            return Err(Fault::NoReview);
+        }
+        self.atomic(|| {
+            self.update(
+                "UPDATE tasks SET accepted=1,epoch=epoch+1
+                 WHERE id=? AND epoch=? AND NOT paused AND NOT accepted AND NOT reviewed",
+                params![task.id, task.epoch],
+            )?;
+            self.update(
+                "UPDATE paired_runs SET epoch=epoch+1
+                 WHERE task=? AND epoch=? AND workspace=1 AND state='ready'",
+                params![task.id, task.epoch],
+            )
+        })
     }
 
     pub fn accept(&self, task: &Task, current: &File) -> Result<()> {

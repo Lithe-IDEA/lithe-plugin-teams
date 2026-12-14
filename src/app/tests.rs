@@ -100,6 +100,8 @@ fn old_selection_is_only_in_details_even_on_replay() {
         let details = Value::from(p.render(&mut db, lang).unwrap()).to_string();
         assert!(details.contains("full-1."));
         p.overview = false;
+        p.target("first.0123456789abcdef00000000", false).unwrap();
+        p.change(&p.action("scope"), "task").unwrap();
         assert!(!send(&mut p, &db, &task).text.contains(&selection));
         p.pending.clear();
         db.post(&task, p.route, "写一个快速排序算法").unwrap();
@@ -171,6 +173,8 @@ fn failed_review_preparation_rolls_back_the_input_and_preserves_the_draft() {
     let (db, mut p, t) = project();
     db.capture(&t, &file(&"a".repeat(33000))).unwrap();
     let task = db.task(t.id).unwrap();
+    p.relays = true;
+    p.change(&p.action("mode"), "file").unwrap();
     p.route.who = Role::Review;
     p.change(&p.action("body"), "Please review this change")
         .unwrap();
@@ -229,10 +233,10 @@ fn file(text: &str) -> File {
 }
 
 fn send(panel: &mut Panel, db: &Store, task: &Task) -> TicketForTest {
-    let request = prepare(db, task, panel.route, Lang::default(), Scope::Task, false).unwrap();
+    panel.prepare(db, task, Lang::default(), false).unwrap();
+    let request = &panel.pending[&panel.route];
     let id = request.ticket.node.clone();
     let text = request.draft.text.clone();
-    panel.pending.insert(panel.route, request);
     TicketForTest { id, text }
 }
 struct TicketForTest {
@@ -335,6 +339,8 @@ fn only_a_confirmed_reply_advances_the_recipient_to_the_frozen_boundary() {
 #[test]
 fn review_requires_the_exact_public_snapshot_and_a_separate_user_acceptance() {
     let (mut db, mut p, base) = project();
+    p.relays = true;
+    p.change(&p.action("mode"), "file").unwrap();
     let lang = Lang::default();
     let v1 = file("first change");
     assert!(db.capture(&base, &v1).unwrap());
@@ -434,7 +440,7 @@ fn history_is_bounded_but_review_evidence_is_never_silently_shortened() {
             &db.task(task.id).unwrap(),
             p.route,
             Lang::default(),
-            Scope::Task,
+            Scope::File,
             false
         )
         .unwrap_err(),
@@ -491,6 +497,7 @@ fn private_preview_shows_the_question_before_the_task_context() {
     for locale in ["zh-Hans", "en-US"] {
         let (db, mut panel, task) = project();
         panel.picker = true;
+        panel.change(&panel.action("mode"), "file").unwrap();
         panel
             .target("second.0123456789abcdef00000000", true)
             .unwrap();
@@ -517,6 +524,7 @@ fn private_composer_has_one_clear_next_step_and_keeps_the_team_separate() {
     let (mut db, mut panel, _) = project();
     panel.picker = true;
     panel.relays = true;
+    panel.workspace_relays = true;
     for locale in ["zh-Hans", "en-US"] {
         let l = Lang::new(locale);
         panel
@@ -712,6 +720,7 @@ fn task_home_keeps_the_room_and_moves_task_bound_private_chats_to_details() {
         let (mut db, mut panel, task) = project();
         panel.picker = true;
         panel.relays = true;
+        panel.workspace_relays = true;
         let lang = Lang::new(locale);
         let home = Value::from(panel.render(&mut db, lang).unwrap()).to_string();
         assert!(home.contains("agentPair") && home.contains("auto.") && home.contains("manual."));
@@ -744,6 +753,8 @@ fn assignment_defaults_to_messages_and_can_remove_the_task_before_preview() {
     db.capture(&t, &file("new revision")).unwrap();
     let task = db.task(t.id).unwrap();
     panel.picker = true;
+    panel.relays = true;
+    panel.change(&panel.action("mode"), "file").unwrap();
     panel
         .target("second.0123456789abcdef00000000", false)
         .unwrap();
@@ -851,6 +862,8 @@ fn blocked_start_preserves_drafts_and_requires_the_exact_saved_revision() {
     let (mut db, mut panel, task) = project();
     panel.picker = true;
     panel.relays = true;
+    panel.workspace_relays = true;
+    panel.file_mode = true;
     let lang = Lang::new("zh-Hans");
     panel.change(&panel.action("body"), "local draft").unwrap();
     let snapshot = |id: &str, version, text: &str| {
@@ -949,6 +962,7 @@ fn repeated_empty_posts_keep_the_room_and_never_reuse_an_earlier_message() {
         let (mut db, mut panel, task) = project();
         panel.picker = true;
         panel.relays = true;
+        panel.workspace_relays = true;
         let lang = Lang::new(locale);
         let hint = lang.t(
             "请先输入消息或引用选区",
@@ -1020,4 +1034,135 @@ fn empty_private_save_is_local_to_its_composer_and_quote_alone_is_valid() {
     assert_eq!(notes[0].text, quote);
     assert!(db.chat(&task, room, i64::MAX, 3).unwrap().is_empty());
     assert!(panel.composer().unwrap().quote.is_empty());
+}
+
+#[test]
+fn reopening_a_linked_task_requires_an_explicit_file_choice() {
+    let (mut db, mut panel, task) = project();
+    let l = Lang::new("zh-Hans");
+    panel.picker = true;
+    panel.relays = true;
+    panel.workspace_relays = true;
+    panel.open_saved(&task);
+    let screen = Value::from(panel.render(&mut db, l).unwrap()).to_string();
+    assert!(screen.contains("自由协作") && screen.contains("开始自动协作"));
+    assert!(!screen.contains(&file("initial").path) && !panel.file_mode);
+    panel.change(&panel.action("mode"), "file").unwrap();
+    assert!(panel.file_mode);
+    panel.file_issue = Some(FileIssue::Missing);
+    let screen = Value::from(panel.render(&mut db, l).unwrap()).to_string();
+    assert!(screen.contains("重新检查文件"));
+    panel.change(&panel.action("mode"), "workspace").unwrap();
+    assert!(!panel.file_mode && panel.file_issue.is_none());
+    panel.change(&panel.action("body"), "quicksort").unwrap();
+    panel.preview_workspace(&db, &task, l).unwrap();
+    let proposal = &panel.relay.as_ref().unwrap().proposal;
+    assert_eq!(proposal.wire()["scope"], "workspace");
+    assert!(proposal.text.contains("quicksort") && !proposal.text.contains("initial"));
+    panel.stop_pair(&db).unwrap();
+    assert_eq!(panel.composer().unwrap().body, "quicksort");
+    assert_eq!(db.latest_public(task.id).unwrap(), 0);
+    panel.workspace_relays = false;
+    let unsupported = Value::from(panel.render(&mut db, l).unwrap()).to_string();
+    assert!(!unsupported.contains("开始自动协作") && unsupported.contains("不支持自由协作"));
+}
+
+#[test]
+fn workspace_preview_leaves_hidden_and_private_inputs_alone() {
+    let (db, mut p, t) = project();
+    p.change(&p.action("body"), "hidden text").unwrap();
+    p.overview = true;
+    p.preview_workspace(&db, &t, Lang::default()).unwrap();
+    assert!(p.relay.take().unwrap().staged.is_none());
+    p.overview = false;
+    p.route.private = true;
+    p.change(&p.action("body"), "private note").unwrap();
+    p.preview_workspace(&db, &t, Lang::default()).unwrap();
+    assert!(!p.relay.unwrap().proposal.text.contains("private note"));
+}
+
+#[test]
+fn free_preview_reserves_room_for_review_before_granting_a_turn() {
+    let (db, mut panel, t) = project();
+    let lang = Lang::new("zh-Hans");
+    for n in 0..19 {
+        db.post(&t, panel.route, &format!("note-{n}")).unwrap();
+    }
+    panel.change(&panel.action("body"), "unsent").unwrap();
+    panel.preview_workspace(&db, &t, lang).unwrap();
+    assert!(panel.relay.is_none() && panel.notice.contains("尚未启动"));
+    assert_eq!(panel.composer().unwrap().body, "unsent");
+    assert_eq!(db.latest_public(t.id).unwrap(), 19);
+    panel.change(&panel.action("body"), "").unwrap();
+    panel.preview_workspace(&db, &t, lang).unwrap();
+    let run = panel.relay.as_mut().unwrap();
+    run.start(&db, None).unwrap();
+    run.reply(&db, None, "builder answer", lang).unwrap();
+    assert_eq!(run.proposal.text.matches("note-").count(), 19);
+    assert!(run.proposal.text.contains("builder answer"));
+    run.stop(&db).unwrap();
+}
+
+#[test]
+fn changing_back_to_free_discards_only_the_unconfirmed_file() {
+    let db = Store::memory();
+    let mut p = Panel::new(PathBuf::new(), true);
+    p.landing = true;
+    p.change("goal", "Sort").unwrap();
+    p.change("criteria", "ascending").unwrap();
+    let l = Lang::new("zh-Hans");
+    let start = serde_json::json!(view::tasks(&p, &[], l)).to_string();
+    assert!(start.contains("自由协作") && !start.contains("关联当前文件"));
+    p.change("newMode", "file").unwrap();
+    p.baseline = Some(file("old text"));
+    p.selection = Some("excerpt".into());
+    p.change("newMode", "workspace").unwrap();
+    assert!(p.baseline.is_none() && p.selection.is_none());
+    p.create(&db).unwrap();
+    let task = db.task(p.route.task).unwrap();
+    assert!(task.file.is_none() && task.goal == "Sort" && task.criteria == "ascending");
+}
+
+#[test]
+fn task_drafts_follow_file_choice_even_for_private_and_reopened_tasks() {
+    let (mut db, mut panel, base) = project();
+    db.capture(&base, &file("unpublished revision")).unwrap();
+    let t = db.task(base.id).unwrap();
+    panel.picker = true;
+    panel.relays = true;
+    panel.workspace_relays = true;
+    let lang = Lang::new("zh-Hans");
+    for private in [false, true] {
+        let mut threads = Vec::new();
+        for mode in [None, Some("file"), Some("workspace")] {
+            panel.open_saved(&t);
+            if let Some(mode) = mode {
+                panel.change(&panel.action("mode"), "file").unwrap();
+                panel.change(&panel.action("mode"), mode).unwrap();
+            }
+            panel
+                .target("second.0123456789abcdef00000000", private)
+                .unwrap();
+            if !private {
+                panel.change(&panel.action("scope"), "task").unwrap();
+            }
+            panel.prepare(&db, &t, lang, false).unwrap();
+            let view = Value::from(panel.render(&mut db, lang).unwrap()).to_string();
+            let draft = panel.pending.remove(&panel.route).unwrap();
+            let with_file = mode == Some("file");
+            assert!(draft.draft.text.contains(&t.goal) && draft.draft.text.contains(&t.criteria));
+            assert_eq!(draft.draft.text.contains("src/search.ts"), with_file);
+            assert_eq!(
+                draft.draft.text.contains("unpublished revision"),
+                with_file && !private
+            );
+            assert_eq!(draft.draft.text.contains("initial"), with_file && !private);
+            assert_eq!(draft.ticket.review, with_file && !private);
+            assert_eq!(view.contains("文件路径"), with_file && private);
+            assert_eq!(view.contains("两版文件全文"), with_file && !private);
+            threads.push(draft.draft.thread);
+        }
+        assert_ne!(threads[0], threads[1]);
+        assert_eq!(threads[0], threads[2]);
+    }
 }

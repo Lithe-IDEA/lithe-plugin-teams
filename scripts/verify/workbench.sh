@@ -26,7 +26,7 @@ if [[ "${1:-}" != --logs ]]; then
     -count=1 -timeout=40s -run "^TestTeamsRejectIncompatiblePackage$" -v ./internal/pluginservice
   if [[ "${1:-}" == --install ]]; then exit 0; fi
   scripts/desktop/desktop-go.sh test -tags "vivahead lithevisual" -overlay="$overlay" \
-    -count=1 -timeout=120s -run '^TestTeams(Workbench|CollaborationFiles|Discussion)$' -v ./internal/workbench
+    -count=1 -timeout=120s -run '^TestTeams(Workbench|CollaborationFiles|Discussion|FreeCollaboration)$' -v ./internal/workbench
 fi
 exec scripts/desktop/desktop-go.sh test -tags "vivahead lithevisual" -overlay="$overlay" \
   -count=1 -timeout=40s -run '^TestTeamsLogWindow$' -v ./internal/logwindow
