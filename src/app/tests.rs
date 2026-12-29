@@ -1166,3 +1166,36 @@ fn task_drafts_follow_file_choice_even_for_private_and_reopened_tasks() {
         assert_eq!(threads[0], threads[2]);
     }
 }
+
+#[test]
+fn close_offers_release_only_after_the_last_owned_view_is_cleaned_up() {
+    let app = Teams::default();
+    let first = ("workspace".to_string(), 1, "panel".to_string());
+    let second = ("workspace".to_string(), 2, "panel".to_string());
+    for key in [&first, &second] {
+        app.views
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Some(Panel::new(PathBuf::new(), true)));
+    }
+    let keep = ScopedViewResult::Keep(ViewResult::Unchanged);
+    assert_eq!(app.close(&first).unwrap(), keep);
+    assert_eq!(app.close(&first).unwrap(), keep);
+    assert_eq!(
+        app.close(&second).unwrap(),
+        ScopedViewResult::ReleaseBackend
+    );
+    assert_eq!(app.close(&second).unwrap(), keep);
+}
+
+#[test]
+fn a_close_that_overtakes_an_event_leaves_cleanup_to_its_handler() {
+    let app = Teams::default();
+    let key = ("workspace".to_string(), 1, "busy".to_string());
+    app.views.lock().unwrap().insert(key.clone(), None);
+    assert_eq!(
+        app.close(&key).unwrap(),
+        ScopedViewResult::Keep(ViewResult::Unchanged)
+    );
+    assert!(!app.views.lock().unwrap().contains_key(&key));
+}

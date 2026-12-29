@@ -4,7 +4,9 @@ use crate::lang::{clean, Fault, Lang, Result};
 use crate::relay::{Outcome, Relay};
 use crate::store::{File, Member, Role, Route, Store, Task};
 use crate::view;
-use lithe_plugin_sdk::view::{ViewEvent, ViewEventKind as Kind, ViewResult, ViewSurface};
+use lithe_plugin_sdk::view::{
+    ScopedViewResult, ViewEvent, ViewEventKind as Kind, ViewResult, ViewSurface,
+};
 use lithe_plugin_sdk::{Context, FunctionError, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -27,7 +29,7 @@ impl Teams {
         &self,
         event: ViewEvent,
         ctx: &Context,
-    ) -> std::result::Result<ViewResult, FunctionError> {
+    ) -> std::result::Result<ScopedViewResult, FunctionError> {
         if matches!(event.kind, Kind::Change | Kind::Refresh | Kind::Close) {
             ctx.suppress_success_diagnostics();
         }
@@ -36,7 +38,7 @@ impl Teams {
             .map_err(|err| err.report(lang).into())
     }
 
-    fn dispatch(&self, event: ViewEvent, ctx: &Context, lang: Lang) -> Result<ViewResult> {
+    fn dispatch(&self, event: ViewEvent, ctx: &Context, lang: Lang) -> Result<ScopedViewResult> {
         if ctx.caller().is_some() || event.surface != ViewSurface::ToolWindow(WINDOW.into()) {
             return Err(Fault::Workspace);
         }
@@ -48,11 +50,7 @@ impl Teams {
         );
         let views = || self.views.lock().map_err(|_| Fault::Storage);
         if event.kind == Kind::Close {
-            let closed = views()?.remove(&key).flatten();
-            if let Some(panel) = closed {
-                panel.release_closed()?;
-            }
-            return Ok(ViewResult::Unchanged);
+            return self.close(&key);
         }
         let editor = Editor::new(ctx)?;
         let mut panel = if event.kind == Kind::Open {
@@ -74,7 +72,7 @@ impl Teams {
                     .map_err(|_| Fault::Workspace)?;
             }
             views()?.insert(key, Some(p));
-            return Ok(result);
+            return Ok(ScopedViewResult::Keep(result));
         } else {
             views()?
                 .get_mut(&key)
@@ -169,7 +167,23 @@ impl Teams {
             drop(locked);
             panel.release_closed()?;
         }
-        result
+        result.map(ScopedViewResult::Keep)
+    }
+
+    // A missing entry is a stale close. An empty slot belongs to a handler
+    // that must finish its own cleanup before the backend can be stopped.
+    fn close(&self, key: &(String, u64, String)) -> Result<ScopedViewResult> {
+        let mut views = self.views.lock().map_err(|_| Fault::Storage)?;
+        let Some(Some(panel)) = views.remove(key) else {
+            return Ok(ScopedViewResult::Keep(ViewResult::Unchanged));
+        };
+        drop(views);
+        panel.release_closed()?;
+        if self.views.lock().map_err(|_| Fault::Storage)?.is_empty() {
+            Ok(ScopedViewResult::ReleaseBackend)
+        } else {
+            Ok(ScopedViewResult::Keep(ViewResult::Unchanged))
+        }
     }
 }
 
